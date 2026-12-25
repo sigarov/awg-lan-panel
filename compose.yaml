@@ -1,0 +1,50 @@
+name: awg-lan-panel
+
+services:
+  awg-lan-panel:
+    # Veröffentlichtes Image von Docker Hub. Für einen eigenen Build:
+    #   docker build -t sigarov/awg-lan-panel:2.1.2 .
+    image: sigarov/awg-lan-panel:2.1.2
+    container_name: awg-lan-panel
+    restart: unless-stopped
+    init: true
+
+    # Host-Netzwerk: das Panel baut awglan und ändert die Routen des Hosts.
+    network_mode: host
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+      - /run:size=1m,mode=755
+
+    environment:
+      AWG_DEV: ${AWG_DEV:-awglan}
+      LAN_DEV: ${LAN_DEV:-enp1s0}
+      AWG_TABLE: ${AWG_TABLE:-100}
+      AWG_RULE_PRIO: ${AWG_RULE_PRIO:-100}
+      AWG_LIST: /config/clients.list
+      PANEL_DATA: /config
+      PANEL_TUNNEL_CONF: /config/awglan.conf
+      # Zugriffsschutz gilt für das lokale LAN; Anmeldung: admin/admin.
+      PANEL_SECRET: ${PANEL_SECRET:-}
+      PANEL_COOKIE_SECURE: ${PANEL_COOKIE_SECURE:-0}
+      PANEL_ALLOWED_NET: ${PANEL_ALLOWED_NET:-}
+      LAN_CIDR: ${LAN_CIDR:-192.168.10.0/24}
+      CLIENT_DNS: ${CLIENT_DNS:-1.1.1.1, 9.9.9.9}
+      SAMPLE_INTERVAL: ${SAMPLE_INTERVAL:-30}
+      SPEED_INTERVAL: ${SPEED_INTERVAL:-2}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+    volumes:
+      - ./config:/config
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

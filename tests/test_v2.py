@@ -1,0 +1,419 @@
+from __future__ import annotations
+
+import io
+import os
+import shutil
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+
+from conftest import csrf, login, sample_conf, wg_key
+
+
+# --------------------------------------------------------------------- conf
+
+def test_conf_from_awg_router_is_parsed_and_sanitized(panel):
+    out = panel.validate_conf(sample_conf())
+    for expected in ["PrivateKey =", "Address = 10.8.1.2/32", "Jc = 4", "Jmin = 10",
+                     "S1 = 12", "H4 = 4", "I1 = <r 2><b 0x00>", "HeaderProtectionKey =",
+                     "ContentPaddingAddition = 10-100", "PresharedKey =",
+                     "Endpoint = 192.168.10.97:4310", "PersistentKeepalive = 25"]:
+        assert expected in out
+    assert "PostUp" not in out and "must-not-run" not in out
+    assert "SaveConfig" not in out
+    assert "DNS =" not in out
+    assert out.count("Table = off") == 1
+    assert "Table = auto" not in out
+
+
+@pytest.mark.parametrize("old,new", [
+    ("PrivateKey = " + wg_key(1), "PrivateKey = not-base64"),
+    ("Address = 10.8.1.2/32", "Address = ::1/128"),
+    ("Endpoint = 192.168.10.97:4310", "Endpoint = kein-port"),
+    ("AllowedIPs = 0.0.0.0/0, ::/0", ""),
+    ("PublicKey = " + wg_key(2), "PublicKey = " + wg_key(9)[:-2]),
+    ("MTU = 1376", "MTU = 12"),
+])
+def test_invalid_conf_is_rejected(panel, old, new):
+    with pytest.raises(ValueError):
+        panel.validate_conf(sample_conf().replace(old, new))
+
+
+def test_missing_peer_or_private_key_is_rejected(panel):
+    with pytest.raises(ValueError, match="Peer"):
+        panel.validate_conf(sample_conf().split("[Peer]")[0])
+    with pytest.raises(ValueError, match="PrivateKey"):
+        panel.validate_conf(sample_conf().replace("PrivateKey =", "XKey ="))
+
+
+def test_conf_file_is_private_and_roundtrips(panel):
+    normalized = panel.validate_conf(sample_conf())
+    panel._write_tunnel_conf(normalized)
+    assert panel.TUNNEL_CONF.read_text(encoding="utf-8") == normalized
+    if os.name == "posix":
+        assert panel.TUNNEL_CONF.stat().st_mode & 0o777 == 0o600
+    assert panel.validate_conf(panel.TUNNEL_CONF.read_text(encoding="utf-8")) == normalized
+
+
+# ---------------------------------------------------------------- login/UI
+
+def test_fresh_database_creates_admin_admin(panel):
+    with panel.db() as conn:
+        row = conn.execute("SELECT username,password_hash FROM users").fetchone()
+    assert row["username"] == "admin"
+    assert row["password_hash"] != "admin"
+    assert panel.check_password_hash(row["password_hash"], "admin")
+
+
+def test_guard_redirects_to_login(client, panel):
+    response = client.get("/")
+    assert response.status_code == 302 and "/login" in response.headers["Location"]
+    response = client.post("/add", data={"ip": "192.168.10.50"})
+    assert response.status_code in (302, 401)
+    assert panel.read_list() == []
+
+
+def test_wrong_password_is_rejected(client, panel):
+    response = login(client, panel, password="wrong")
+    assert response.status_code == 200
+    assert b"falsch" in response.data
+    assert client.get("/").status_code == 302
+
+
+def test_login_works_and_settings_reachable(admin_client, panel):
+    response = admin_client.get("/settings")
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert "Tunnel / AWG Router" in body and "Einstellungen" in body
+    assert "PrivateKey" in body  # nur als Platzhalter im leeren Textfeld
+    assert "Speichern und verbinden" in body
+
+
+def test_password_change_is_optional_not_forced(admin_client, panel):
+    assert admin_client.get("/").status_code == 200
+    data = {"csrf_token": csrf(admin_client), "username": "admin",
+            "current_password": "admin", "new_password": "neues-passwort-123",
+            "new_password2": "neues-passwort-123"}
+    assert admin_client.post("/settings/account", data=data).status_code == 302
+    admin_client.post("/logout", data={"csrf_token": csrf(admin_client)})
+    assert login(admin_client, panel, password="admin").status_code == 200
+    assert login(admin_client, panel, password="neues-passwort-123").status_code == 302
+
+
+def test_post_without_csrf_is_rejected(admin_client, panel):
+    response = admin_client.post("/add", data={"ip": "192.168.10.50"})
+    assert response.status_code == 400
+    assert panel.read_list() == []
+
+
+def test_client_config_page_shows_ip_mask_gateway_dns(admin_client, panel, monkeypatch):
+    monkeypatch.setattr(panel, "_replace_clients", lambda old, new: None)
+    with panel.db() as conn:
+        conn.execute("INSERT INTO clients(ip,created_at) VALUES(?,?)", ("192.168.10.92", "x"))
+    monkeypatch.setattr(panel, "host_ip_info", lambda: ("192.168.10.97", "255.255.255.0"))
+    body = admin_client.get("/client/192.168.10.92").get_data(as_text=True)
+    for expected in ("192.168.10.92", "255.255.255.0", "192.168.10.97", "1.1.1.1",
+                     "9.9.9.9", "IPv6", "deaktiviert", "nicht"):
+        assert expected in body
+    assert "PrivateKey" not in body
+    assert admin_client.get("/client/192.168.10.200").status_code == 404
+
+
+def test_index_shows_counters_and_client_config_link(admin_client, panel, monkeypatch):
+    monkeypatch.setattr(panel, "neigh", lambda: {"192.168.10.92": "REACHABLE"})
+    monkeypatch.setattr(panel, "hostname", lambda ip: "test.fritz.box")
+    monkeypatch.setattr(panel, "tunnel_info", lambda: "awglan: up")
+    with panel.db() as conn:
+        conn.execute("INSERT INTO clients(ip,created_at) VALUES('192.168.10.92','x')")
+        conn.execute("INSERT INTO traffic VALUES('192.168.10.92',?,?,?)", (panel.local_today(), 1000, 2000))
+    body = admin_client.get("/").get_data(as_text=True)
+    for expected in ("192.168.10.92", "Heute", "7 Tage", "30 Tage", "Gesamt",
+                     "Konfiguration", "Reparieren", "test.fritz.box", "2.0 KB"):
+        assert expected in body
+
+
+# ------------------------------------------------------------------ traffic
+
+def test_traffic_totals_use_calendar_days(panel, monkeypatch):
+    fixed_today = date(2026, 12, 25)
+    monkeypatch.setattr(panel, "local_today",
+                        lambda offset=0: (fixed_today - timedelta(days=offset)).isoformat())
+    with panel.db() as conn:
+        for idx, day in enumerate(["2026-12-25", "2026-12-24", "2026-12-19", "2026-11-26", "2026-11-25"]):
+            conn.execute("INSERT INTO traffic VALUES('192.168.10.92',?,?,?)", (day, 10 ** idx, 2 * 10 ** idx))
+    result = panel.traffic_for("192.168.10.92")
+    assert result["today"] == {"up": 1, "down": 2}
+    assert result["d7"] == {"up": 1 + 10 + 100, "down": 2 + 20 + 200}
+    assert result["d30"] == {"up": 1 + 10 + 100 + 1000, "down": 2 + 20 + 200 + 2000}
+    assert result["all"]["up"] == 11111
+    assert result["all"]["down"] == 22222
+
+
+def test_samples_add_only_the_delta(panel, monkeypatch):
+    # iptables-save (nft-backend) setzt Kommentare in Anführungszeichen.
+    lines = ['[100:1000] -A AWG_LAN_ACCT -s 192.168.10.92/32 -o awglan -m comment --comment "awg-panel:up:192.168.10.92" -j RETURN',
+             '[200:8000] -A AWG_LAN_ACCT -d 192.168.10.92/32 -i awglan -m comment --comment "awg-panel:down:192.168.10.92" -j RETURN']
+    monkeypatch.setattr(panel.shutil, "which", lambda n: "/usr/sbin/iptables-save")
+    monkeypatch.setattr(panel, "sh", lambda *a: panel.subprocess.CompletedProcess(a, 0, "\n".join(lines), ""))
+    monkeypatch.setattr(panel, "local_today", lambda offset=0: "2026-12-25")
+    panel.sample_counters()
+    first = panel.traffic_for("192.168.10.92")
+    assert first["today"] == {"up": 1000, "down": 8000}
+    lines[0] = lines[0].replace("[100:1000]", "[150:1300]")
+    lines[1] = lines[1].replace("[200:8000]", "[250:8600]")
+    panel.sample_counters()
+    second = panel.traffic_for("192.168.10.92")
+    assert second["today"] == {"up": 1300, "down": 8600}
+    panel.sample_counters()
+    assert panel.traffic_for("192.168.10.92")["today"] == {"up": 1300, "down": 8600}
+
+
+def test_restart_does_not_double_count_kernel_counters(panel, monkeypatch):
+    lines = ['[100:1000] -A AWG_LAN_ACCT -s 192.168.10.92/32 -o awglan -m comment --comment "awg-panel:up:192.168.10.92" -j RETURN',
+             '[200:8000] -A AWG_LAN_ACCT -d 192.168.10.92/32 -i awglan -m comment --comment "awg-panel:down:192.168.10.92" -j RETURN']
+    monkeypatch.setattr(panel.shutil, "which", lambda n: "/usr/sbin/iptables-save")
+    monkeypatch.setattr(panel, "sh", lambda *a: panel.subprocess.CompletedProcess(a, 0, "\n".join(lines), ""))
+    monkeypatch.setattr(panel, "local_today", lambda offset=0: "2026-12-25")
+    panel.sample_counters()
+    assert panel.traffic_for("192.168.10.92")["all"] == {"up": 1000, "down": 8000}
+    # Neustart: In-Memory-Baseline weg, Kernelzähler laufen weiter.
+    panel._last_counts.clear()
+    lines[0] = lines[0].replace("[100:1000]", "[160:1600]")
+    lines[1] = lines[1].replace("[200:8000]", "[260:8800]")
+    panel.sample_counters()
+    assert panel.traffic_for("192.168.10.92")["all"] == {"up": 1600, "down": 8800}
+    # Beim Leeren der Zählerkette wird die persistente Baseline zurückgesetzt.
+    with panel.db() as conn:
+        conn.execute("DELETE FROM counter_state")
+    panel.sample_counters()
+    assert panel.traffic_for("192.168.10.92")["all"] == {"up": 1600, "down": 8800}
+
+
+# ------------------------------------------------------------- tunnel/config
+
+def test_save_tunnel_writes_conf_and_applies(panel, monkeypatch):
+    calls = []
+    monkeypatch.setattr(panel, "tunnel_up", lambda: calls.append("up"))
+    monkeypatch.setattr(panel, "apply_rules", lambda: calls.append("rules"))
+    panel.save_tunnel_config(sample_conf())
+    assert panel.TUNNEL_CONF.exists()
+    assert "PrivateKey" in panel.TUNNEL_CONF.read_text(encoding="utf-8")
+    assert calls == ["up", "rules"]
+
+
+def test_failed_new_config_rolls_back_to_old(panel, monkeypatch):
+    old = panel.validate_conf(sample_conf().replace("Jc = 4", "Jc = 7"))
+    panel._write_tunnel_conf(old)
+    attempts = []
+
+    def fake_up():
+        attempts.append(panel.TUNNEL_CONF.read_text(encoding="utf-8"))
+        if len(attempts) == 1:
+            raise panel.PanelError("simulierter Fehler")
+
+    monkeypatch.setattr(panel, "tunnel_up", fake_up)
+    monkeypatch.setattr(panel, "apply_rules", lambda: None)
+    with pytest.raises(panel.PanelError):
+        panel.save_tunnel_config(sample_conf())
+    assert "Jc = 7" in panel.TUNNEL_CONF.read_text(encoding="utf-8")
+    assert len(attempts) == 2
+    assert "Jc = 4" in attempts[0] and "Jc = 7" in attempts[1]
+
+
+def test_upload_via_settings_reaches_save(admin_client, panel, monkeypatch):
+    saved = []
+    monkeypatch.setattr(panel, "save_tunnel_config", lambda text: saved.append(text))
+    data = {"csrf_token": csrf(admin_client),
+            "config_file": (io.BytesIO(sample_conf().encode()), "test.conf")}
+    response = admin_client.post("/settings/tunnel", data=data,
+                                 content_type="multipart/form-data")
+    assert response.status_code == 302
+    assert saved and "PrivateKey =" in saved[0]
+    # Nach dem Speichern wird der Private Key nie in die Antwort geschrieben.
+    body = admin_client.get("/settings").get_data(as_text=True)
+    assert wg_key(1) not in body
+
+
+def test_paste_textarea_via_settings_reaches_save(admin_client, panel, monkeypatch):
+    saved = []
+    monkeypatch.setattr(panel, "save_tunnel_config", lambda text: saved.append(text))
+    response = admin_client.post("/settings/tunnel",
+                                 data={"csrf_token": csrf(admin_client), "config_text": sample_conf()})
+    assert response.status_code == 302
+    assert saved and "PresharedKey =" in saved[0]
+
+
+def test_apply_rules_builds_lan_bypass_accounting_and_priority(panel, monkeypatch):
+    panel._write_legacy(["192.168.10.50"])
+    calls = []
+
+    def fake_sh(*args):
+        calls.append(args)
+        if args[:4] == ("ip", "-4", "rule", "show"):
+            return panel.subprocess.CompletedProcess(args, 0, "0: from all lookup local\n32766: from all lookup main\n", "")
+        if args[:2] == ("ip", "route") or args[:3] == ("ip", "-4", "rule"):
+            return panel.subprocess.CompletedProcess(args, 0, "", "")
+        if args[:2] == ("iptables", "-w"):
+            if "-C" in args or "-L" in args:
+                return panel.subprocess.CompletedProcess(args, 1, "", "not found")
+            return panel.subprocess.CompletedProcess(args, 0, "", "")
+        return panel.subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(panel, "sh", fake_sh)
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/" + n)
+    monkeypatch.setattr(panel, "ensure_forward", lambda: None)
+    monkeypatch.setattr(panel, "sample_counters", lambda: None)
+    monkeypatch.setattr(panel, "lan_network", lambda: panel.ipaddress.IPv4Network("192.168.10.0/24"))
+    panel.apply_rules(["192.168.10.50"])
+    flat = [" ".join(c) for c in calls]
+    assert "ip route replace default dev awglan table 100" in flat
+    assert "ip route replace 192.168.10.0/24 dev enp1s0 table 100" in flat
+    assert "ip -4 rule add from 192.168.10.50 lookup 100 priority 100" in flat
+    assert any("iptables -w 5 -A AWG_LAN_ACCT -s 192.168.10.50 -o awglan" in c for c in flat)
+    assert any("--comment awg-panel:down:192.168.10.50 -j RETURN" in c for c in flat)
+    assert any("iptables -w 5 -I FORWARD 1 -j AWG_LAN_ACCT" in c for c in flat)
+    assert any("TCPMSS" in c for c in flat)
+
+
+def test_rules_healthy_detects_missing_rule_or_route(panel, monkeypatch):
+    state = {
+        "rules": "100: from 192.168.10.50 lookup 100\n32766: from all lookup main\n",
+        "routes": "default dev awglan scope link\n192.168.10.0/24 dev enp1s0 scope link\n",
+        "iptables_rc": 0,
+    }
+
+    def fake_sh(*args):
+        if args[:4] == ("ip", "-4", "rule", "show"):
+            return panel.subprocess.CompletedProcess(args, 0, state["rules"], "")
+        if args[:2] == ("ip", "-4") and args[2:3] == ("route",):
+            return panel.subprocess.CompletedProcess(args, 0, state["routes"], "")
+        if args[:1] == ("iptables",):
+            return panel.subprocess.CompletedProcess(args, state["iptables_rc"], "", "")
+        raise AssertionError(args)
+
+    monkeypatch.setattr(panel, "sh", fake_sh)
+    monkeypatch.setattr(panel, "_interface_exists", lambda: True)
+    monkeypatch.setattr(panel, "lan_network", lambda: panel.ipaddress.IPv4Network("192.168.10.0/24"))
+    assert panel.rules_healthy(["192.168.10.50"]) is True
+    state["rules"] = "32766: from all lookup main\n"
+    assert panel.rules_healthy(["192.168.10.50"]) is False
+    state["rules"] = "100: from 192.168.10.50 lookup 100\n"
+    state["routes"] = "default dev awglan scope link\n"
+    assert panel.rules_healthy(["192.168.10.50"]) is False
+    state["routes"] = "default dev awglan scope link\n192.168.10.0/24 dev enp1s0 scope link\n"
+    state["iptables_rc"] = 1
+    assert panel.rules_healthy(["192.168.10.50"]) is False
+    monkeypatch.setattr(panel, "_interface_exists", lambda: False)
+    assert panel.rules_healthy(["192.168.10.50"]) is True
+
+
+# ---------------------------------------------------- UI 2.1 / live speed
+
+def test_period_dropdown_is_global_and_selects_column(admin_client, panel, monkeypatch):
+    monkeypatch.setattr(panel, "neigh", lambda: {"192.168.10.92": "REACHABLE"})
+    monkeypatch.setattr(panel, "hostname", lambda ip: "test.fritz.box")
+    monkeypatch.setattr(panel, "tunnel_info", lambda: "awglan: up")
+    monkeypatch.setattr(panel, "local_today", lambda offset=0: {0: "2026-12-25", 6: "2026-12-19", 29: "2026-11-26"}.get(offset, "0000"))
+    with panel.db() as conn:
+        conn.execute("INSERT INTO clients(ip,created_at) VALUES('192.168.10.92','x')")
+        conn.execute("INSERT INTO traffic VALUES('192.168.10.92','2026-12-25',1000,2000)")
+        conn.execute("INSERT INTO traffic VALUES('192.168.10.92','2026-12-20',2000,4000)")
+        conn.execute("INSERT INTO traffic VALUES('192.168.10.92','2026-11-30',3000,8000)")
+        conn.execute("INSERT INTO traffic VALUES('192.168.10.92','2026-11-01',10000,100000)")
+    body = admin_client.get("/?period=7d").get_data(as_text=True)
+    assert body.count("name=period") == 1 + 2 + 1  # Dropdown + Reparieren/Entfernen + Hinzufügen
+    assert "<option value='7d' selected>7 Tage</option>" in body
+    assert "<option value='30d'>30 Tage</option>" in body
+    assert "<option value='all'>Gesamt</option>" in body
+    head_start = body.index("<th class=period-head>")
+    head_end = body.index("</th>", head_start)
+    head = body[head_start:head_end]
+    assert ">Anzeigen<" not in head  # kein sichtbarer Button; Dropdown löst automatisch aus
+    assert head.index("<select id=period") < head.index("class=period-label>Zeitraum</label>")
+    assert "min-width:8.2em" in body
+    assert "thead th{vertical-align:bottom" in body
+    assert "class=period-cell>" in body
+    assert body.count("class=period-cell>") == 1
+    assert panel.human(6000) in body  # 7 Tage Download: 2000 + 4000
+    assert panel.human(14000) not in body  # 30 Tage nicht in 7-Tage-Ansicht
+    assert panel.human(114000) not in body  # Gesamt nicht in 7-Tage-Ansicht
+    body30 = admin_client.get("/?period=30d").get_data(as_text=True)
+    assert "<option value='30d' selected>30 Tage</option>" in body30
+    assert panel.human(14000) in body30
+    assert panel.human(114000) not in body30
+    body_all = admin_client.get("/?period=all").get_data(as_text=True)
+    assert "<option value='all' selected>Gesamt</option>" in body_all
+    assert panel.human(114000) in body_all
+    # Aktionen stehen im IP-Feld und der Geschwindigkeitsblock ganz rechts.
+    assert body.count("class=actions") == 1
+    assert "class=speed-cell" in body and "Mbit/s" in body
+    assert "data-speed-ip='192.168.10.92'" in body
+
+
+def test_delete_requires_second_confirmation(admin_client, panel, monkeypatch):
+    with panel.db() as conn:
+        conn.execute("INSERT INTO clients(ip,created_at) VALUES('192.168.10.92','x')")
+    monkeypatch.setattr(panel, "apply_rules", lambda *a, **k: None)
+    monkeypatch.setattr(panel, "_write_legacy", lambda ips: None)
+    monkeypatch.setattr(panel, "sample_counters", lambda: None)
+    monkeypatch.setattr(panel, "neigh", lambda: {})
+    monkeypatch.setattr(panel, "hostname", lambda ip: "")
+    monkeypatch.setattr(panel, "tunnel_info", lambda: "ok")
+    token = csrf(admin_client)
+    first = admin_client.post("/del", data={"csrf_token": token, "ip": "192.168.10.92", "period": "30d"})
+    assert first.status_code == 302
+    assert "confirm_del=192.168.10.92" in first.headers["Location"]
+    assert "period=30d" in first.headers["Location"]
+    assert panel.read_list() == ["192.168.10.92"]  # erster Klick hat nichts gelöscht
+    warning = admin_client.get(first.headers["Location"]).get_data(as_text=True)
+    assert "Wirklich entfernen?" in warning
+    assert "Ja, entfernen" in warning and "Abbrechen" in warning
+    second = admin_client.post("/del", data={"csrf_token": token, "ip": "192.168.10.92",
+                                             "period": "30d", "confirm": "yes"})
+    assert second.status_code == 302
+    assert panel.read_list() == []
+
+
+def test_speed_api_requires_login_and_returns_snapshot(admin_client, panel, client, monkeypatch):
+    panel._speed_state["192.168.10.92"] = {"down": 12.5, "up": 1.25}
+    body = admin_client.get("/api/speed").get_json()
+    assert body["clients"]["192.168.10.92"] == {"down": 12.5, "up": 1.25}
+    assert admin_client.get("/speed.js").status_code == 200
+    assert "/api/speed" in admin_client.get("/speed.js").get_data(as_text=True)
+    # Ohne Anmeldung wird weder die API noch das Skript ausgeliefert.
+    anon = panel.app.test_client()
+    assert anon.get("/api/speed").status_code == 302
+    assert anon.get("/speed.js").status_code == 302
+
+
+def test_poll_speed_computes_megabits_per_second(panel, monkeypatch):
+    readings = iter([{"192.168.10.92": [1000, 10000]}, {"192.168.10.92": [2000, 30000]}])
+    times = iter([10.0, 12.0])
+    monkeypatch.setattr(panel, "read_accounting", lambda: next(readings))
+    monkeypatch.setattr(panel.time, "monotonic", lambda: next(times))
+    monkeypatch.setattr(panel.shutil, "which", lambda n: "/usr/sbin/iptables-save")
+    panel.poll_speed()
+    assert panel.speed_snapshot()["192.168.10.92"] == {"up": None, "down": None}
+    panel.poll_speed()
+    snap = panel.speed_snapshot()["192.168.10.92"]
+    assert snap["up"] == pytest.approx(1000 * 8 / 2 / 1_000_000)
+    assert snap["down"] == pytest.approx(20000 * 8 / 2 / 1_000_000)
+    # Ein Zähler-Reset darf keine negativen Werte liefern.
+    readings2 = iter([{"192.168.10.92": [100, 200]}])
+    monkeypatch.setattr(panel, "read_accounting", lambda: next(readings2))
+    monkeypatch.setattr(panel.time, "monotonic", lambda: 14.0)
+    panel.poll_speed()
+    snap = panel.speed_snapshot()["192.168.10.92"]
+    assert snap["up"] == pytest.approx(100 * 8 / 2 / 1_000_000)
+    assert snap["down"] == pytest.approx(200 * 8 / 2 / 1_000_000)
+
+
+def test_index_contains_script_and_csp_allows_it(admin_client, panel, monkeypatch):
+    monkeypatch.setattr(panel, "neigh", lambda: {})
+    monkeypatch.setattr(panel, "tunnel_info", lambda: "ok")
+    response = admin_client.get("/")
+    body = response.get_data(as_text=True)
+    assert "<script src='/speed.js' defer></script>" in body
+    csp = response.headers["Content-Security-Policy"]
+    assert "script-src 'self'" in csp and "connect-src 'self'" in csp

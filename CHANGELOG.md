@@ -1,0 +1,93 @@
+# Änderungen – AWG LAN Panel 2.1.2
+
+## Dokumentation aufgeteilt und bereinigt
+
+- `README.md` ist jetzt die englische Hauptdokumentation und dient zugleich als
+  Beschreibung des Docker-Hub-Repositories.
+- Die deutsche Fassung liegt unter `README.de.md`.
+- Hostspezifische Betriebs- und Rollback-Notizen wurden aus dem öffentlichen
+  Quellstand entfernt und liegen getrennt außerhalb des Repositories.
+- Die bisherige separate `DOCKER_HUB.md` entfällt; die Docker-Hub-Beschreibung
+  wurde auf den neuen Stand gebracht und wird aus `README.md` gepflegt.
+- MIT-Lizenz ergänzt (`LICENSE`).
+- `.gitignore` und `.dockerignore` schließen jetzt auch `.env.*`-Varianten
+  (außer `.env.example`), Tunnel-Konfigurationen, Schlüsseldateien, Datenbanken
+  und Logdateien ein.
+
+## Docker-Hub-Veröffentlichung
+
+- Image `sigarov/awg-lan-panel:2.1.2` und `latest` veröffentlicht
+  (Digest `sha256:cfc829d3b1348b2f038fcc718d0a951c5cf511e953ffe27c20f55fdab0b49ac0`).
+- `compose.yaml` nutzt jetzt das Docker-Hub-Image statt eines lokalen Builds.
+- Alte Tags `1.0.0`–`1.0.3` bleiben unverändert.
+- Öffentliche Repository-Übersicht unter Docker Hub veröffentlicht
+  (heute Bestandteil von `README.md`): Installation, Voraussetzungen,
+  Funktionen, Sicherheit.
+
+## 2.1.2 – Spaltenkopf und Zeitraumwerte ausgerichtet
+
+- Alle Spaltenüberschriften stehen auf derselben Grundlinie; das Dropdown
+  bleibt oberhalb von „Zeitraum“.
+- „Zeitraum“ und die zugehörigen Datenwerte sind jetzt mittig in der Spalte
+  ausgerichtet.
+
+## 2.1.1 – Zeitraum-Kopfzeile aufgeräumt
+
+- Dropdown steht jetzt über der Beschriftung „Zeitraum“ und ist breit genug
+  für „7 Tage“, „30 Tage“ und „Gesamt“.
+- Button „Anzeigen“ entfernt; die Auswahl wird beim Ändern automatisch
+  übernommen.
+
+## 2.1.0 – Bedienoberfläche und Live-Geschwindigkeit
+
+- Aktionen „Konfiguration“, „Reparieren“, „Entfernen“ stehen als Reihe unter
+  der IP-Adresse statt rechts neben der Zeile.
+- Entfernen ist zweistufig: erster Klick zeigt Warnung und Bestätigung,
+  erst „Ja, entfernen“ löscht. „Abbrechen“ lässt alles unverändert.
+- 7 Tage / 30 Tage / Gesamt sind zu einer Spalte mit einem gemeinsamen
+  Dropdown zusammengefasst; „Heute“ bleibt separat. Auswahl per `?period=`.
+- Aktuelle Geschwindigkeit pro Gerät ganz rechts: ↓ Download / ↑ Upload in
+  Mbit/s, Messung alle 2 Sekunden über `/api/speed` und `/speed.js` ohne
+  Neuladen der Seite. Datenmengen bleiben bei der 30-Sekunden-Messung.
+- 31 Tests bestanden.
+
+## neu
+
+- **Tunnel / AWG Router:** `.conf` vom `awg-router` (Client „Ubuntu GW“) per
+  Textfeld oder Datei-Upload; Validierung, sichere Ablage (0600), Aufbau von
+  `awglan` als AmneziaWG-Client, Status, Neu verbinden, Trennen, Rollback.
+- **Sichere Anmeldung:** Session-Login, Passwort gehasht, Erststart
+  `admin/admin`, Benutzername/Passwort optional in den Einstellungen änderbar.
+- **Einstellungsseite** mit Button in der Navigation.
+- **Client-Konfiguration** pro Gerät: IP, Maske, Gateway, DNS, IPv6-Hinweis.
+- **Verbrauchszähler** pro Gerät: heute, 7 Tage, 30 Tage, gesamt für Upload
+  und Download; SQLite-Tageswerte, Messung alle 30 Sekunden.
+- **LAN-Ausnahme** `192.168.10.0/24` direkt über `enp1s0`.
+- **Verbindung reparieren** setzt Conntrack-Einträge des Geräts zurück und
+  wendet Regeln neu an.
+- **Automatische Regelprüfung** alle 30 Sekunden: `ip_forward`, NAT, `ip rule`s,
+  Tabellenrouten und Zählerkette werden geprüft und bei Bedarf repariert.
+- **Zähler-Baseline persistent** (`counter_state`): Ein Container-Neustart
+  ergänzt nur die neue Differenz und zählt bereits gespeicherte Kernelwerte
+  nicht erneut.
+- Ubuntu-26.04-Image mit `amneziawg-tools` 3.1, `conntrack`, iptables,
+  iproute2; weiterhin read-only, `cap_drop: ALL` + `NET_ADMIN`.
+- 24 neue Tests; isolierter Integrationstest auf dem Ubuntu-Host bestanden.
+
+## aus 1.0.3 übernommen/verbessert
+
+- Nur gültige IPv4-Adressen, atomares Schreiben, CSRF, HTML-Escaping,
+  Security-Header, Fehlerbehandlung, Rollback, Waitress, Healthcheck,
+  idempotente iptables-Regeln.
+- Alte `clients.list` wird beim ersten Start nach SQLite migriert und weiter
+  als lesbare Sicherung geschrieben.
+- Keine Umstellung mehr auf `pip`-Basissystem; Python 3.14 im Ubuntu-Image.
+
+## Grenzen
+
+- Automatische periodische Regelprüfung eingebaut (zusammen mit der
+  Zählerprobe); der Button „Reparieren“ bleibt für gezielte Fälle vorhanden.
+- Optionaler DNS-Leak-Schutz nicht aktiviert.
+- Kein `vpn://`, keine mehreren Tunnelprofile, kein Serverbetrieb.
+- Echte Umstellung des Tunnels auf dem Host erfolgt erst mit dem Speichern der
+  richtigen `.conf` in der Weboberfläche.

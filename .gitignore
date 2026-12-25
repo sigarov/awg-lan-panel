@@ -1,0 +1,23 @@
+# Secrets und lokaler Zustand
+.env
+.env.*
+!.env.example
+config/
+*.list
+*.conf
+*.key
+*.pem
+*.db
+*.sqlite*
+*.log
+
+# Entwicklung
+.venv/
+venv/
+.testdeps/
+.tmp/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+Thumbs.db
+.DS_Store

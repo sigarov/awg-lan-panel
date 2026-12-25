@@ -1,0 +1,204 @@
+# AWG LAN Panel 2.1.2 (Deutsch)
+
+[English documentation](README.md) · [Änderungen](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
+
+Web-Panel für einen Ubuntu-Host: Ausgewählte LAN-Geräte werden anhand ihrer
+IPv4-Adresse durch einen **AmneziaWG-Client-Tunnel** geleitet. Das Panel ist
+der Client **„Ubuntu GW“** des `awg-router` und bekommt dessen `.conf` über
+die Weboberfläche – kein Terminal, kein Docker-Compose-Secret.
+
+```text
+LAN-Geräte (Gateway = IP des Ubuntu-Hosts)
+        │
+        ▼
+Ubuntu-Host: Panel verwaltet awglan (AmneziaWG-Client)
+        │  .conf von Client „Ubuntu GW“ aus dem awg-router
+        ▼
+awg-router → Internet
+```
+
+Die LAN-Geräte selbst brauchen **keine WireGuard-App und keinen Schlüssel**.
+
+## Docker Hub
+
+Das veröffentlichte Image liegt unter
+**[sigarov/awg-lan-panel](https://hub.docker.com/r/sigarov/awg-lan-panel)**:
+
+```bash
+docker pull sigarov/awg-lan-panel:2.1.2
+# oder der aktuelle Stand:
+docker pull sigarov/awg-lan-panel:latest
+```
+
+Die feste Tag-Version `2.1.2` entspricht dem Inhalt von `latest` zum
+Veröffentlichungszeitpunkt. Die früheren Tags `1.0.0`–`1.0.3` bleiben
+unverändert erreichbar. Die mitgelieferte `compose.yaml` verwendet das
+Docker-Hub-Image (kein lokaler Build nötig). Wer aus dem Quellcode bauen will:
+`docker build -t sigarov/awg-lan-panel:2.1.2 .`
+
+## Funktionen
+
+- **Tunnel / AWG Router:** `.conf` im Textfeld einfügen **oder** als Datei
+  hochladen, dann „Speichern und verbinden“.
+- Konfiguration wird mit `0600` im Daten-Volume gespeichert und nie wieder
+  vollständig angezeigt. PrivateKey/PresharedKey landen nicht in Logs.
+- AmneziaWG-Felder (`Jc`, `Jmin`, `Jmax`, `S1`–`S4`, `H1`–`H4`, `I1`,
+  `HeaderProtectionKey`, …) bleiben erhalten. Unsichere `awg-quick`-Hooks
+  (`PostUp`, `PreUp`, `SaveConfig`) und `DNS` werden verworfen;
+  `Table = off` wird erzwungen, weil das Panel die Routen selbst verwaltet.
+- Fehlgeschlagene neue Konfiguration → automatischer Rückfall auf die letzte
+  funktionierende; bei der ersten Konfiguration wird kein halber Tunnel
+  gestartet.
+- **Anmeldung:** Erststart `admin` / `admin`; Passwort und Benutzername können
+  in den Einstellungen geändert werden. Kein Zwangswechsel.
+- **Client-Konfiguration:** pro Gerät eine Seite mit IPv4-Adresse, Subnetzmaske,
+  Gateway (Host), DNS `1.1.1.1` / `9.9.9.9` und Hinweis IPv6 aus.
+- **Verbrauchsanzeige:** Heute immer sichtbar; 7 Tage, 30 Tage und Gesamt über
+  ein gemeinsames Dropdown in einer Spalte. Aktualisierung etwa jede Minute.
+- **Aktuelle Geschwindigkeit:** pro Gerät ganz rechts ↓ Download / ↑ Upload in
+  Mbit/s, Aktualisierung alle ca. 2 Sekunden per `/api/speed` ohne Seitenreload.
+- **Aktionen unter der IP:** „Konfiguration“, „Reparieren“ und „Entfernen“
+  liegen in einer Reihe unter der IP-Adresse.
+- **Sicheres Entfernen:** Der erste Klick zeigt nur eine Warnung mit
+  „Ja, entfernen“ und „Abbrechen“; erst der zweite Klick löscht das Gerät.
+- **LAN-Ausnahme:** `192.168.10.0/24` bleibt direkt über `enp1s0` erreichbar,
+  Internet läuft weiter durch den Tunnel.
+- **Verbindung reparieren:** Regeln neu anwenden, Verbindungsdaten des Geräts
+  bereinigen und ARP-Eintrag auffrischen.
+- Waitress statt Flask-Entwicklungsserver, CSRF-Schutz, Security-Header,
+  Docker-Healthcheck, gepinnte Python-Pakete.
+
+## Voraussetzungen auf dem Host
+
+- Echter Linux-Host (getestet mit Ubuntu 26.04) mit Docker Engine und
+  Docker Compose v2; das Image ist für `linux/amd64` gebaut.
+- Ubuntu mit geladenem Kernelmodul `amneziawg` und funktionierender
+  `awg-router`-Gegenstelle. Das Image enthält `awg`, `awg-quick`, `iproute2`,
+  `iptables`, `conntrack`, Python 3 und die gepinnten Pakete.
+- `net.ipv4.ip_forward=1` (auf dem Host gesetzt).
+- IPv6 im Router deaktiviert (dann keine IPv6-Sonderregeln nötig) oder separat
+  behandelt; das Panel routet nur IPv4.
+- Die Geräte nutzen die LAN-IP des Hosts als Gateway. Ihr DNS sollte nicht der
+  Router sein, sondern z. B. `1.1.1.1`/`9.9.9.9`; sonst kann DNS ins Leere
+  laufen. Eine optionale DNS-Sperre ist nicht aktiviert.
+- Auf dem Host darf kein anderer Dienst und kein anderer Container dieselbe
+  `awglan`-Schnittstelle verwalten.
+
+## Schnellstart
+
+Die mitgelieferte [`compose.yaml`](compose.yaml) verwendet das veröffentlichte
+Image; ein lokaler Build ist nicht nötig. Im Projektordner auf dem Ubuntu-Host:
+
+```bash
+cp .env.example .env          # optional: LAN_DEV, LAN_CIDR usw. anpassen
+mkdir -p config
+sudo chown 0:0 config         # Container-Root muss schreiben können (cap_drop: ALL)
+docker compose pull
+docker compose up -d
+```
+
+Danach `http://HOST-IP:8080` öffnen (ersetze `HOST-IP` durch die LAN-IP des
+Hosts).
+
+### Erste Schritte
+
+1. Anmelden mit `admin` / `admin`.
+2. **Einstellungen → Tunnel / AWG Router** öffnen.
+3. Im `awg-router` beim Client **„Ubuntu GW“** die `.conf` holen.
+4. Inhalt einfügen oder `.conf` auswählen → **„Speichern und verbinden“**.
+5. Optional in den Einstellungen Benutzername/Passwort ändern.
+6. Die IPv4-Adressen der zu routenden LAN-Geräte hinzufügen. Die Geräte müssen
+   die LAN-IP des Hosts als Gateway verwenden. Der Button **„Konfiguration“**
+   neben einem Gerät zeigt die einzutragenden Werte.
+
+Beim Speichern wird die `awglan`-Schnittstelle mit der neuen Konfiguration neu
+angelegt. Die verwalteten Routing- und NAT-Regeln werden idempotent ergänzt.
+
+## Umgebungsvariablen (Compose)
+
+Die mitgelieferte `.env.example` dokumentiert die wichtigsten Werte; eine
+`.env`-Datei ist optional.
+
+| Variable | Standard | Bedeutung |
+|---|---|---|
+| `AWG_DEV` | `awglan` | Interface, das als AmneziaWG-Client angelegt wird |
+| `LAN_DEV` | `enp1s0` | LAN-Interface |
+| `LAN_CIDR` | `192.168.10.0/24` | direkt erreichbares LAN (Ausnahme vom Tunnel) |
+| `AWG_TABLE` | `100` | Policy-Routing-Tabelle |
+| `AWG_RULE_PRIO` | `100` | Priorität der `ip rule`s |
+| `PANEL_ALLOWED_NET` | leer | optional erlaubte CIDRs für hinzufügbare Geräte |
+| `CLIENT_DNS` | `1.1.1.1, 9.9.9.9` | DNS-Empfehlung auf der Client-Seite |
+| `SAMPLE_INTERVAL` | `30` | Sekunden zwischen Zählerproben |
+| `SPEED_INTERVAL` | `2` | Sekunden zwischen Geschwindigkeitsproben (Mbit/s) |
+| `PANEL_SECRET` | leer | optionaler Session-Schlüssel; leer = zufällig je Start |
+| `PANEL_COOKIE_SECURE` | `0` | `1` hinter HTTPS-Proxy |
+| `LOG_LEVEL` | `INFO` | Logstufe |
+
+Die Daten liegen in `/config` (Bind-Mount `./config`). Die alten Variablen
+`PANEL_USER`/`PANEL_PASS` werden nicht mehr verwendet.
+
+## Betrieb und Datenmengen
+
+- Gezählt wird nur weitergeleiteter IPv4-Verkehr der ausgewählten Geräte.
+  Download = Transport vom Tunnel zum LAN-Gerät; Upload = umgekehrt.
+- Die Kernelzähler stehen in der eigenen Kette `AWG_LAN_ACCT`, vor den
+  ACCEPT-Regeln. Alle 30 Sekunden wird die Differenz in die SQLite-Tabelle
+  `traffic` als Tageswert geschrieben. Anzeige summiert Kalendertage in
+  `Europe/Berlin` (einstellbar); 7/30 Tage schließen heute ein.
+- Neustart-/Absturzsicher: gespeicherte Summen und die zuletzt gelesene
+  Rohzähler-Baseline (`counter_state`) bleiben. Bei einem Neustart wird nur die
+  Differenz ergänzt, nie der bereits gespeicherte Betrag erneut. Bei einem harten
+  Absturz können die letzten Sekunden seit der letzten Probe fehlen. Beim
+  Neustart werden noch vorhandene Kernelzähler zuerst verbucht, danach die
+  Regeln neu aufgebaut.
+- Wird ein Gerät entfernt, bleibt seine Historie in `traffic`. Wird dieselbe IP
+  wieder hinzugefügt, erscheinen die alten Summen wieder.
+- „Reparieren“ setzt Verbindungsdaten des Geräts zurück und wendet die Regeln
+  neu an. Zusätzlich prüft das Panel bei jeder Zählerprobe (alle 30 s)
+  `ip_forward`, NAT-Regeln, `ip rule`s, Tabellenrouten und die Zählerkette und
+  wendet die Regeln bei Bedarf automatisch neu an.
+
+## Sicherheit
+
+- Basic Auth wurde durch eine Session-Anmeldung mit gehashten Passwörtern
+  (PBKDF2), CSRF-Token, `HttpOnly`/`SameSite=Strict`-Cookie ersetzt.
+- HTML-Escaping für Hostnamen, Status und gespeicherte Werte; CSP,
+  `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, `Cache-Control: no-store`.
+- Container: read-only Root-Dateisystem, `cap_drop: ALL` + nur `NET_ADMIN`,
+  `no-new-privileges`, tmpfs `/tmp` und `/run`, Log-Rotation.
+- **`admin/admin` ist nur für das lokale LAN gedacht.** Das Panel hat
+  weitreichende Netzwerkrechte; ein eigenes Passwort in den Einstellungen ist
+  dringend empfohlen. Kein Internet-Portforwarding auf Port 8080.
+- Das Datenverzeichnis muss dem Container-Root gehören (`chown 0:0 config`),
+  weil `cap_drop: ALL` auch `DAC_OVERRIDE` entfernt. Compose legt ein neues
+  Verzeichnis normalerweise selbst als Root an.
+
+## Tests
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+Die Tests decken u. a. ab: echte `awg-router`-Konfigurationsstruktur und
+Parser, Sicherheitsfilter, Schlüsseldatei, Login `admin/admin`, optionale
+Passwortänderung, CSRF, Client-Konfigurationsseite, Tages-/7-/30-Gesamtsummen,
+Zählerdifferenzen, Tunnel-Rollback, Text- und Datei-Upload sowie die erzeugten
+Routing-/Zählerbefehle. Die Testsuite mockt die externen Netzwerkbefehle.
+Zusätzlich wurde das Image in einem isolierten Bridge-Netzwerk mit einer
+Dummy-`.conf` getestet: `awg-quick` legte `awglan` an, Tabellen-Route,
+LAN-Ausnahme, `ip rule` und iptables-Zählerkette wurden geprüft.
+
+## Backup und Wiederherstellung
+
+Das Datenverzeichnis `./config` enthält `panel.db`, `awglan.conf` (Rechte
+`0600`) und die lesbare `clients.list`. Es enthält den Tunnel-PrivateKey und
+Nutzungsdaten und sollte nur geschützt gesichert werden.
+
+Für eine Wiederherstellung den Container stoppen, den Inhalt von `config/`
+zurückspielen, `sudo chown 0:0 config` setzen und mit `docker compose up -d`
+starten.
+
+## Lizenz
+
+[MIT](LICENSE)

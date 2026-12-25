@@ -1,0 +1,24 @@
+# Keine Secrets, Konfiguration oder Entwicklungsdateien ins Image bringen.
+config/
+**/*.list
+**/*.conf
+**/*.key
+**/*.pem
+**/*.db
+**/*.sqlite*
+**/*.log
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+.venv/
+venv/
+.testdeps/
+.tmp/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+examples/
+*.md
