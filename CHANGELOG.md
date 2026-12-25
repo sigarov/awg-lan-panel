@@ -1,5 +1,22 @@
 # Änderungen – AWG LAN Panel 2.1.2
 
+## GitHub Actions und automatischer Docker-Build
+
+- `.github/workflows/tests.yml` ergänzt: führt pytest auf Python 3.12 und 3.14
+  bei Pushes auf `main` und bei Pull Requests aus.
+- `.github/workflows/docker-image.yml` ergänzt: baut das `linux/amd64`-Image
+  bei Pull Requests und Pushes auf `main`, ohne es zu veröffentlichen.
+  Ein Versions-Tag `vX.Y.Z` veröffentlicht den passenden Tag und `latest`
+  (nur stabile Versionen) auf Docker Hub.
+- Manueller Start des Docker-Workflows mit `publish=true` und `tag` baut und
+  veröffentlicht genau diesen Tag.
+- Repository-Secrets `DOCKERHUB_USERNAME` und `DOCKERHUB_TOKEN` eingerichtet
+  (Docker-Hub-Zugriffstoken mit `repo:write`).
+- Verifiziert: Tests auf Python 3.12 und 3.14 bestanden; Docker-Build auf
+  `main` bestanden; manueller Publish mit einem temporären Test-Tag
+  erfolgreich, der Test-Tag danach wieder entfernt. `latest` und `2.1.2`
+  blieben unverändert.
+
 ## Dokumentation aufgeteilt und bereinigt
 
 - `README.md` ist jetzt die englische Hauptdokumentation und dient zugleich als
