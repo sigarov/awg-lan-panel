@@ -2,6 +2,9 @@
 
 ## GitHub Actions und automatischer Docker-Build
 
+- CI-Badge oben in `README.md` und `README.de.md` ergänzt: Es zeigt den Status
+  des Test-Workflows und verlinkt zur Actions-Seite. Der Workflow heißt in
+  GitHub Actions jetzt `CI` (die Datei bleibt `.github/workflows/tests.yml`).
 - `.github/workflows/tests.yml` ergänzt: führt pytest auf Python 3.12 und 3.14
   bei Pushes auf `main` und bei Pull Requests aus.
 - `.github/workflows/docker-image.yml` ergänzt: baut das `linux/amd64`-Image

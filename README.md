@@ -1,3 +1,4 @@
+[![CI](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml)
 # AWG LAN Panel
 
 **Version 2.1.2** · [Source code](https://github.com/sigarov/awg-lan-panel) · [Deutsch](README.de.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
@@ -218,7 +219,7 @@ also the source for the Docker Hub repository description.
 
 ### GitHub Actions
 
-- [`Tests`](.github/workflows/tests.yml) runs the pytest suite for pushes to
+- [`CI`](.github/workflows/tests.yml) runs the pytest suite for pushes to
   `main` and pull requests on Python 3.12 and 3.14.
 - [`Docker image`](.github/workflows/docker-image.yml) builds the `linux/amd64`
   image for pull requests and pushes to `main` without publishing it. Pushing a

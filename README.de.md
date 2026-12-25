@@ -1,3 +1,4 @@
+[![CI](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml)
 # AWG LAN Panel 2.1.2 (Deutsch)
 
 [English documentation](README.md) · [Quellcode](https://github.com/sigarov/awg-lan-panel) · [Änderungen](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
@@ -191,7 +192,7 @@ LAN-Ausnahme, `ip rule` und iptables-Zählerkette wurden geprüft.
 
 ## GitHub Actions
 
-- [`Tests`](.github/workflows/tests.yml) führt die Testsuite bei Pushes auf
+- [`CI`](.github/workflows/tests.yml) führt die Testsuite bei Pushes auf
   `main` und bei Pull Requests auf Python 3.12 und 3.14 aus.
 - [`Docker image`](.github/workflows/docker-image.yml) baut das
   `linux/amd64`-Image bei Pull Requests und Pushes auf `main`, ohne es zu
