@@ -11,6 +11,7 @@ config/
 .env.*
 !.env.example
 .git
+.github
 .gitignore
 .venv/
 venv/

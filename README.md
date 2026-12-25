@@ -216,6 +216,19 @@ The source tree contains `app.py`, `Dockerfile`, `compose.yaml`, `.env.example`,
 the requirements files, the tests and the documentation. The English README is
 also the source for the Docker Hub repository description.
 
+### GitHub Actions
+
+- [`Tests`](.github/workflows/tests.yml) runs the pytest suite for pushes to
+  `main` and pull requests on Python 3.12 and 3.14.
+- [`Docker image`](.github/workflows/docker-image.yml) builds the `linux/amd64`
+  image for pull requests and pushes to `main` without publishing it. Pushing a
+  version tag such as `v2.1.3` publishes the matching image tag to Docker Hub
+  and updates `latest` for stable versions.
+- The Docker workflow can also be started manually. It builds without pushing
+  by default; with `publish=true` and a Docker `tag` it pushes that tag.
+- Publishing uses the repository secrets `DOCKERHUB_USERNAME` and
+  `DOCKERHUB_TOKEN`. The token is a Docker Hub access token with `repo:write`.
+
 ## Documentation
 
 - [German documentation](README.de.md)

@@ -189,6 +189,21 @@ Zusätzlich wurde das Image in einem isolierten Bridge-Netzwerk mit einer
 Dummy-`.conf` getestet: `awg-quick` legte `awglan` an, Tabellen-Route,
 LAN-Ausnahme, `ip rule` und iptables-Zählerkette wurden geprüft.
 
+## GitHub Actions
+
+- [`Tests`](.github/workflows/tests.yml) führt die Testsuite bei Pushes auf
+  `main` und bei Pull Requests auf Python 3.12 und 3.14 aus.
+- [`Docker image`](.github/workflows/docker-image.yml) baut das
+  `linux/amd64`-Image bei Pull Requests und Pushes auf `main`, ohne es zu
+  veröffentlichen. Ein Versions-Tag wie `v2.1.3` veröffentlicht den passenden
+  Image-Tag auf Docker Hub und aktualisiert `latest` für stabile Versionen.
+- Der Docker-Workflow kann auch manuell gestartet werden. Standardmäßig baut
+  er nur; mit `publish=true` und einem Docker-`tag` veröffentlicht er genau
+  diesen Tag.
+- Zum Veröffentlichen werden die Repository-Secrets `DOCKERHUB_USERNAME` und
+  `DOCKERHUB_TOKEN` verwendet. Das Token ist ein Docker-Hub-Zugriffstoken mit
+  `repo:write`.
+
 ## Backup und Wiederherstellung
 
 Das Datenverzeichnis `./config` enthält `panel.db`, `awglan.conf` (Rechte
