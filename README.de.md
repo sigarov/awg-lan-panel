@@ -1,6 +1,6 @@
 # AWG LAN Panel 2.1.2 (Deutsch)
 
-[English documentation](README.md) · [Änderungen](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
+[English documentation](README.md) · [Quellcode](https://github.com/sigarov/awg-lan-panel) · [Änderungen](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
 
 Web-Panel für einen Ubuntu-Host: Ausgewählte LAN-Geräte werden anhand ihrer
 IPv4-Adresse durch einen **AmneziaWG-Client-Tunnel** geleitet. Das Panel ist

@@ -1,6 +1,6 @@
 # AWG LAN Panel
 
-**Version 2.1.2** · [Deutsch](README.de.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
+**Version 2.1.2** · [Source code](https://github.com/sigarov/awg-lan-panel) · [Deutsch](README.de.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
 
 A small, self-hosted web panel that routes **selected LAN devices** through an
 **AmneziaWG client tunnel** on a Linux host. You choose devices by IPv4 address

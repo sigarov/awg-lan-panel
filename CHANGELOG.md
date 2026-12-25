@@ -14,6 +14,15 @@
   (außer `.env.example`), Tunnel-Konfigurationen, Schlüsseldateien, Datenbanken
   und Logdateien ein.
 
+## GitHub-Veröffentlichung
+
+- Quellcode unter <https://github.com/sigarov/awg-lan-panel> veröffentlicht
+  (Branch `main`, Tag `v2.1.2`).
+- GitHub-Repository-Beschreibung, Homepage und Themen gesetzt.
+- Die Docker-Hub-Beschreibung verlinkt auf das GitHub-Repository. Das native
+  Feld „Source Repository“ bei Docker Hub bleibt ohne verbundenen
+  Automated-Build nicht setzbar.
+
 ## Docker-Hub-Veröffentlichung
 
 - Image `sigarov/awg-lan-panel:2.1.2` und `latest` veröffentlicht
