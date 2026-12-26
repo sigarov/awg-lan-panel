@@ -7,6 +7,8 @@ config/
 *.conf
 *.key
 *.pem
+# Selbstsignierte TLS-Fixtures nur für die HA-Tests (keine echten Schlüssel).
+!tests_ha/fixtures/*.pem
 *.db
 *.sqlite*
 *.log

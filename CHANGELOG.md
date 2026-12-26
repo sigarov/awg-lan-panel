@@ -26,7 +26,9 @@
   `AWG_HA_SOCKET`/`AWG_HA_CONFIG_DIR` mit.
 - **Tests:** 358 Tests gesammelt; `356 passed, 2 skipped` auf Windows bzw.
   `357 passed, 1 skipped` auf Linux (AF_UNIX-Tests). Die CI führt die gesamte
-  Suite inklusive der HA-Tests aus.
+  Suite inklusive der HA-Tests aus. Die selbstsignierten TLS-Fixtures der
+  Probe-Tests (`tests_ha/fixtures/`) sind eingecheckt; ohne sie fehlten sie
+  in GitHub Actions und drei HTTPS-Tests schlugen fehl.
 - **Offen:** echte Zwei-Node-Matrix mit zwei realen Hosts, automatischer
   Geräte-/Revisionsabgleich zweier Panels, Paketverlust-/Timing-Tests.
 
