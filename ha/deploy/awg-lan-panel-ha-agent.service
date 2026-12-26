@@ -1,0 +1,45 @@
+# AWG LAN Panel – HA-Host-Agent
+# (abgenommen auf Ubuntu 26.04 / systemd / Keepalived 2.3.4, echte Hardware)
+#
+# Annahmen: Code liegt unter /opt/awg-lan-panel-ha, Python 3 unter
+# /usr/bin/python3, keepalived + iproute2 sind installiert. Pfade anpassen,
+# falls abweichend. Die Keepalived-Konfiguration unter
+# /etc/keepalived/keepalived.conf wird vom Agenten vollständig verwaltet.
+#
+# Wichtig: keepalived.service nicht automatisch starten lassen
+# (`systemctl disable keepalived`, nicht maskieren). Der Agent startet bzw.
+# lädt Keepalived selbst per reload-or-restart, nachdem er die Track-Dateien
+# geschrieben hat. Sonst startet Keepalived beim Boot früher als der Agent und
+# läuft kurz mit fehlenden Track-Dateien (ohne Inhibit-/Health-Gewicht).
+
+[Unit]
+Description=AWG LAN Panel HA host agent
+Documentation=file:/opt/awg-lan-panel-ha/ha/deploy/README.md
+Wants=network-online.target
+After=network-online.target
+After=keepalived.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/awg-lan-panel-ha
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m ha.agent --config-dir /etc/awg-lan-panel-ha --state-dir /var/lib/awg-lan-panel-ha --runtime-dir /run/awg-lan-panel-ha --socket /run/awg-ha-panel/agent.sock --keepalived-config /etc/keepalived/keepalived.conf --probe-mark 0x4841 --tunnel-table 100 --rule-priority 110 --python /usr/bin/python3
+# Fail-safe: endet der Agent (auch per SIGKILL), geht die Node in FAULT, bis
+# sie wieder gesund geprüft ist. Die Track-Datei bleibt bis zum nächsten Start.
+ExecStopPost=-/bin/sh -c 'printf "1\n" > /run/awg-lan-panel-ha/inhibit.track'
+Restart=on-failure
+RestartSec=2
+# awg-ha-panel: nur der Socket (wird in den Panel-Container gemountet);
+# awg-lan-panel-ha: Track-Dateien, Keepalived-Digest und Rollen-Ereignisse.
+RuntimeDirectory=awg-ha-panel awg-lan-panel-ha
+RuntimeDirectoryMode=0700
+StateDirectory=awg-lan-panel-ha
+StateDirectoryMode=0700
+# Root ist nötig für SO_BINDTODEVICE/SO_MARK und die ip-Policy-Regel.
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

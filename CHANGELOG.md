@@ -1,4 +1,34 @@
-# Änderungen – AWG LAN Panel 2.1.2
+# Änderungen – AWG LAN Panel 2.2.0
+
+## 2.2.0 – Hochverfügbarkeit (HA)
+
+- **Host-Agent** (`ha/`): systemd-Dienst, Keepalived-Instanz mit gewichteten
+  Track-Dateien für Health, Haltebonus (`auto_return=false`) und Inhibit
+  (deaktiviert/Wartung/manueller Wechsel), HTTPS-Probe durch den Tunnel,
+  idempotente Policy-Regel, Unix-Socket-IPC, CLI `python -m ha.ctl` und
+  persistenter Zustand.
+- **Panel-Anbindung:** Seite „HA“ mit Status und Aktionen (`enable`, `disable`,
+  `maintenance`, `switch`, `reload`, `probe_now`), HA-Konfiguration für beide
+  Nodes und Cluster, Peer-Paket-Export/-Import sowie Geräte-Revision bei
+  `/add` und `/del`.
+- **Docker-Probe** (`probe-docker/`) mit Keepalived 2.2.7: Ein-Node- und
+  Zwei-Container-E2E (Failover, manueller Wechsel, Health-Ausfall, Wartung,
+  disable/enable, Neustart) bestanden. `track_file` ersetzt das veraltete
+  `vrrp_track_file` (Keepalived 2.3.4).
+- **Reale Host-Abnahme (eine Node):** Ubuntu 26.04.1 LTS, Keepalived 2.3.4,
+  echter `awglan`-Tunnel, HTTPS-Probe (HTTP 204), VIP, `auto_return` an/aus,
+  Wartung, disable/enable, Wechsel, reload/probe_now, Geräte-Revision sowie
+  Agent- und Host-Neustart (2×) bestätigt. Beim Boot muss
+  `keepalived.service` deaktiviert sein; der Agent startet Keepalived erst,
+  nachdem die Track-Dateien existieren.
+- **Docker-Image:** `sigarov/awg-lan-panel:2.2.0` und `latest` enthalten `ha/`;
+  `compose.yaml` nutzt 2.2.0 und bringt die HA-Bind-Mounts sowie
+  `AWG_HA_SOCKET`/`AWG_HA_CONFIG_DIR` mit.
+- **Tests:** 358 Tests gesammelt; `356 passed, 2 skipped` auf Windows bzw.
+  `357 passed, 1 skipped` auf Linux (AF_UNIX-Tests). Die CI führt die gesamte
+  Suite inklusive der HA-Tests aus.
+- **Offen:** echte Zwei-Node-Matrix mit zwei realen Hosts, automatischer
+  Geräte-/Revisionsabgleich zweier Panels, Paketverlust-/Timing-Tests.
 
 ## GitHub Actions und automatischer Docker-Build
 

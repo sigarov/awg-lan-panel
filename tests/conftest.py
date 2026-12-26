@@ -66,6 +66,8 @@ def panel(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "TUNNEL_CONF", data / "awglan.conf")
     monkeypatch.setattr(module, "FORWARD_FILE", tmp_path / "ip_forward")
     module.FORWARD_FILE.write_text("1\n", encoding="ascii")
+    monkeypatch.setattr(module, "HA_CONFIG_DIR", data / "ha")
+    monkeypatch.setattr(module, "HA_SOCKET", tmp_path / "run" / "awg-ha-panel" / "agent.sock")
     monkeypatch.setattr(module, "DEV", "awglan")
     monkeypatch.setattr(module, "LAN_DEV", "enp1s0")
     monkeypatch.setattr(module, "TABLE", "100")

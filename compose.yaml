@@ -3,8 +3,8 @@ name: awg-lan-panel
 services:
   awg-lan-panel:
     # Veröffentlichtes Image von Docker Hub. Für einen eigenen Build:
-    #   docker build -t sigarov/awg-lan-panel:2.1.2 .
-    image: sigarov/awg-lan-panel:2.1.2
+    #   docker build -t sigarov/awg-lan-panel:2.2.0 .
+    image: sigarov/awg-lan-panel:2.2.0
     container_name: awg-lan-panel
     restart: unless-stopped
     init: true
@@ -39,9 +39,19 @@ services:
       SAMPLE_INTERVAL: ${SAMPLE_INTERVAL:-30}
       SPEED_INTERVAL: ${SPEED_INTERVAL:-2}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # Host-Agent (systemd-Unit): Socket + Konfigverzeichnis müssen zu den
+      # Bind-Mounts weiter unten passen. Beides sind Pfade im Container.
+      AWG_HA_SOCKET: /run/awg-ha-panel/agent.sock
+      AWG_HA_CONFIG_DIR: /config/ha
 
     volumes:
       - ./config:/config
+      # Socket-Verzeichnis des Host-Agenten (0700, nur agent.sock). Das Panel
+      # läuft als root und ist damit dieselbe UID wie der Agent.
+      - /run/awg-ha-panel:/run/awg-ha-panel
+      # Der Host-Agent liest node.json/cluster.json aus /etc/awg-lan-panel-ha;
+      # das Panel schreibt sie nach /config/ha (= hierher).
+      - /etc/awg-lan-panel-ha:/config/ha
 
     logging:
       driver: json-file

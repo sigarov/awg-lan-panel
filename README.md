@@ -1,7 +1,7 @@
 [![CI](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml)
 # AWG LAN Panel
 
-**Version 2.1.2** · [Source code](https://github.com/sigarov/awg-lan-panel) · [Deutsch](README.de.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
+**Version 2.2.0** · [Source code](https://github.com/sigarov/awg-lan-panel) · [Deutsch](README.de.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
 
 A small, self-hosted web panel that routes **selected LAN devices** through an
 **AmneziaWG client tunnel** on a Linux host. You choose devices by IPv4 address
@@ -28,7 +28,7 @@ LAN device ──gateway──▶ Ubuntu host (panel + awglan client) ──▶ 
 The published image is **[sigarov/awg-lan-panel](https://hub.docker.com/r/sigarov/awg-lan-panel)**:
 
 ```bash
-docker pull sigarov/awg-lan-panel:2.1.2   # pinned
+docker pull sigarov/awg-lan-panel:2.2.0   # pinned
 # or
 docker pull sigarov/awg-lan-panel:latest
 ```
@@ -36,9 +36,8 @@ docker pull sigarov/awg-lan-panel:latest
 - `linux/amd64`
 - Based on Ubuntu 26.04; includes `amneziawg-tools` 3.1 (`awg`, `awg-quick`),
   `iproute2`, `iptables`, `conntrack`, Python 3.14, Flask and Waitress
-- Current digest: `sha256:cfc829d3b1348b2f038fcc718d0a951c5cf511e953ffe27c20f55fdab0b49ac0`
-- `2.1.2` is pinned; `latest` currently points to the same image
-- Older tags `1.0.0`–`1.0.3` remain available, unchanged
+- `2.2.0` is pinned; `latest` currently points to the same image
+- Older tags `1.0.0`–`2.1.2` remain available (`2.1.2` and earlier without HA)
 
 ## Features
 
@@ -67,6 +66,10 @@ docker pull sigarov/awg-lan-panel:latest
 - **Self-healing rules** — every 30 seconds `ip_forward`, NAT rules, `ip rule`s,
   table routes and the accounting chain are checked and repaired if needed.
   “Reparieren” resets a device's conntrack entries and reapplies rules.
+- **Optional high availability (HA)** — host agent with Keepalived VRRP,
+  weighted health/hold/inhibit track files, an HTTPS probe through the
+  tunnel, a panel page for status, configuration and actions, and peer-bundle
+  export/import. See [High availability](#high-availability-ha-optional).
 - **Two-step remove** — the first click only shows a warning; only “Ja,
   entfernen” removes the device.
 - Hardened container: read-only root filesystem, `cap_drop: ALL` plus only
@@ -105,7 +108,7 @@ Alternatively, use this standalone `compose.yaml` with the published image:
 ```yaml
 services:
   awg-lan-panel:
-    image: sigarov/awg-lan-panel:2.1.2
+    image: sigarov/awg-lan-panel:2.2.0
     container_name: awg-lan-panel
     restart: unless-stopped
     init: true
@@ -139,6 +142,8 @@ services:
 
 After saving this as `compose.yaml` in an empty directory, run the `mkdir`,
 `chown`, `docker compose pull` and `docker compose up -d` commands shown above.
+This minimal example omits the optional HA bind-mounts and `AWG_HA_*`
+variables; the repository's `compose.yaml` already includes them.
 
 Open `http://<host-ip>:8080` and sign in with `admin` / `admin`. Change the
 password in **Einstellungen**. Under **Einstellungen → Tunnel / AWG Router**,
@@ -152,8 +157,76 @@ shows the values to enter on the device.
 To build the image from source instead of pulling it:
 
 ```bash
-docker build -t sigarov/awg-lan-panel:2.1.2 .
+docker build -t sigarov/awg-lan-panel:2.2.0 .
 ```
+
+## High availability (HA, optional)
+
+Version 2.2.0 adds an optional two-node HA mode: two Linux hosts in the same
+LAN share a Keepalived VRRP VIP; the healthy, enabled master owns the VIP.
+The host agent in [`ha/`](ha/) checks the tunnel with an HTTPS probe and
+drives Keepalived through weighted track files. Configuration, status and
+actions (enable/disable, maintenance, switch, reload, immediate probe) are on
+the **HA** page in the panel.
+
+Each node needs Linux with systemd, `keepalived`, `iproute2` and Python ≥ 3.10
+(validated on Ubuntu 26.04.1 LTS with Keepalived 2.3.4; Keepalived 2.2.7 in
+the container probe), root (for `SO_BINDTODEVICE`, `SO_MARK`, `ip rule` and
+Keepalived) and the same tunnel table as the panel (`AWG_TABLE`, default
+`100`; `--tunnel-table 100` in the unit).
+
+The shipped [`compose.yaml`](compose.yaml) already contains the two host
+bind-mounts and the `AWG_HA_*` variables used by the panel. To enable HA on a
+node:
+
+1. Copy this repository (or at least `ha/`) to `/opt/awg-lan-panel-ha` (owner
+   root) and install Keepalived and iproute2:
+   `sudo apt-get install keepalived iproute2`.
+2. Install the unit, keep systemd from starting Keepalived on its own and
+   enable the agent:
+   ```bash
+   sudo cp ha/deploy/awg-lan-panel-ha-agent.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl disable keepalived    # not mask: the agent starts/reloads it
+   sudo systemctl enable --now awg-lan-panel-ha-agent
+   ```
+   The agent writes the track files first and then starts or reloads
+   Keepalived, so `keepalived.service` must be `disabled`. The target
+   `/etc/keepalived/keepalived.conf` is managed completely by the agent.
+3. On the first node open **HA → HA-Konfiguration bearbeiten** and enter both
+   nodes and the cluster (VIP, VRID, probe targets, base priorities, timings,
+   `auto_return`, LAN/tunnel interfaces, …), then save. Devices are derived
+   from the panel's device list; adding or removing a device bumps
+   `cluster.revision`. Download the **Peer-Paket**, import it on the second
+   node (it becomes that node's local configuration) and make sure both
+   panels have the same device list.
+4. Both nodes read `node.json` and `cluster.json` from
+   `/etc/awg-lan-panel-ha` (written by the panel through the bind mount) on
+   every tick. Activate HA with **enable** in the panel (or
+   `python3 -m ha.ctl enable`). The page shows role, health/probe, priority,
+   yield time and the last transitions.
+
+Agent state lives under `/var/lib/awg-lan-panel-ha` and
+`/run/awg-lan-panel-ha` (state, track files, role events); the socket is
+`/run/awg-ha-panel/agent.sock` (0600). The panel writes its configuration to
+`/config/ha` in the container, which is `/etc/awg-lan-panel-ha` on the host.
+Further details are in [`ha/deploy/README.md`](ha/deploy/README.md) and the
+container probe is described in
+[`probe-docker/README.md`](probe-docker/README.md).
+
+Validation status:
+
+- Real Ubuntu 26.04 hardware with one node, a real AmneziaWG tunnel and
+  Keepalived 2.3.4 was validated: HTTPS probe through the tunnel (HTTP 204),
+  VIP, `auto_return` on/off, maintenance, disable/enable, switch, reload,
+  immediate probe, device revision, agent and host restart (2×).
+- The full **two-node failover matrix on two real hosts is still open**; the
+  second node in the acceptance run was only a placeholder profile. The
+  two-container Keepalived probe in `probe-docker/` and the unit tests pass.
+- There is no automatic device-list/revision synchronisation between two
+  panels yet; import the peer bundle and keep the device lists equal manually.
+- HA is IPv4-only, the agent runs as root and manages the complete Keepalived
+  configuration file.
 
 ## Important environment variables
 
@@ -172,6 +245,9 @@ The optional `.env` file can override the defaults used by `compose.yaml`.
 | `PANEL_SECRET` | empty | Optional session signing key; if empty, a random key is generated on every start |
 | `PANEL_COOKIE_SECURE` | `0` | Set `1` when served only via HTTPS |
 | `LOG_LEVEL` | `INFO` | Log verbosity |
+| `AWG_HA_SOCKET` | `/run/awg-ha-panel/agent.sock` | Unix socket of the HA host agent (set in compose) |
+| `AWG_HA_CONFIG_DIR` | `/config/ha` | Where the panel writes `node.json`/`cluster.json`; compose mounts it to `/etc/awg-lan-panel-ha` |
+| `AWG_HA_TIMEOUT` | `5` | Timeout in seconds for HA agent requests |
 
 The data directory `/config` holds `panel.db` (users, devices, settings, daily
 traffic), `awglan.conf` (mode `0600`) and a human-readable `clients.list`.
@@ -206,7 +282,8 @@ Back up this directory; it contains the tunnel private key and usage history.
 ## Development and tests
 
 The test suite is designed to run without changing the host: it mocks calls to
-`awg`, `awg-quick`, `ip` and `iptables`.
+`awg`, `awg-quick`, `ip` and `iptables`. The HA additions are covered by
+`tests_ha/` and `tests/test_ha_panel.py`.
 
 ```bash
 python -m pip install -r requirements-dev.txt
@@ -223,7 +300,7 @@ also the source for the Docker Hub repository description.
   `main` and pull requests on Python 3.12 and 3.14.
 - [`Docker image`](.github/workflows/docker-image.yml) builds the `linux/amd64`
   image for pull requests and pushes to `main` without publishing it. Pushing a
-  version tag such as `v2.1.3` publishes the matching image tag to Docker Hub
+  version tag such as `v2.2.1` publishes the matching image tag to Docker Hub
   and updates `latest` for stable versions.
 - The Docker workflow can also be started manually. It builds without pushing
   by default; with `publish=true` and a Docker `tag` it pushes that tag.

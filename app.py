@@ -29,6 +29,10 @@ from flask import (Flask, Response, flash, get_flashed_messages, redirect,
                    render_template_string, request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from ha import ipc as ha_ipc
+from ha import panel as ha_panel
+from ha.model import ClusterConfig, NodeConfig, ValidationError
+
 log = logging.getLogger("awg-lan-panel")
 
 LIST_FILE = Path(os.environ.get("AWG_LIST", "/config/clients.list"))
@@ -46,6 +50,9 @@ SPEED_INTERVAL = max(1, int(os.environ.get("SPEED_INTERVAL", "2")))
 FORWARD_FILE = Path("/proc/sys/net/ipv4/ip_forward")
 TUNNEL_CONF = Path(os.environ.get("PANEL_TUNNEL_CONF", str(DATA_DIR / f"{DEV}.conf")))
 PORT = 8080
+HA_CONFIG_DIR = Path(os.environ.get("AWG_HA_CONFIG_DIR", str(DATA_DIR / "ha")))
+HA_SOCKET = Path(os.environ.get("AWG_HA_SOCKET", "/run/awg-ha-panel/agent.sock"))
+HA_IPC_TIMEOUT = float(os.environ.get("AWG_HA_TIMEOUT", "5"))
 ACCT_CHAIN = "AWG_LAN_ACCT"
 WEAK_PASSWORDS = {"changeme", "change-me", "change_me", "password"}
 IFNAME_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,15}$")
@@ -532,6 +539,7 @@ def _replace_clients(old_ips: list[str], new_ips: list[str]) -> None:
     try:
         _write_legacy(new_ips)
         apply_rules(new_ips)
+        ha_sync_devices(new_ips)
     except Exception:
         with db() as conn:
             conn.execute("DELETE FROM clients")
@@ -864,6 +872,7 @@ def page(title: str, body: str, active: str = "", extra_head: str = "") -> str:
         nav = (
             f"<a href='{url_for('index')}'>Geräte</a>"
             f"<a href='{url_for('settings')}'>Einstellungen</a>"
+            f"<a href='{url_for('ha_status')}'>HA</a>"
             f"<form method=post action='{url_for('logout')}' style='display:inline'>"
             f"<input type=hidden name=csrf_token value='{_esc(token)}'><button class=secondary>Abmelden</button></form>"
         )
@@ -1347,6 +1356,731 @@ def disconnect():
 @app.get("/status")
 def status() -> Response:
     return Response(tunnel_info(), mimetype="text/plain")
+
+
+# --------------------------------------------------------------------------
+# Hochverfügbarkeit: Panel-Anbindung an den Host-Agenten
+# --------------------------------------------------------------------------
+
+_HA_IPC_ERROR_CODES = {"bad_request", "unknown_command", "invalid_state",
+                       "invalid_config", "forbidden", "internal"}
+_HA_ERROR_LABELS = (
+    ("config", "Konfiguration"),
+    ("keepalived", "Keepalived"),
+    ("routing", "Probe-Route"),
+    ("probe", "Probe"),
+)
+
+
+def _ha_mapping(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _ha_ipc_message(exc: ha_ipc.IpcClientError) -> str:
+    if exc.code in _HA_IPC_ERROR_CODES:
+        return f"Agent meldet {exc.code}: {exc}"
+    return f"Agent nicht erreichbar: {exc}"
+
+
+def _ha_time(value: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "–"
+    try:
+        tz = ZoneInfo(get_setting("timezone", "Europe/Berlin"))
+        return datetime.fromtimestamp(float(value), tz).strftime("%d.%m.%Y %H:%M:%S")
+    except (OverflowError, OSError, ValueError, ZoneInfoNotFoundError):
+        return "–"
+
+
+def _ha_number(value: object, digits: int = 1) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "?"
+    return f"{float(value):.{digits}f}"
+
+
+def _ha_ja(value: object) -> str:
+    if value is True:
+        return "ja"
+    if value is False:
+        return "nein"
+    return "?"
+
+
+def _ha_last_known_status() -> tuple[dict | None, float | None]:
+    raw = get_setting("ha_last_status", "")
+    if not raw:
+        return None, None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    cached = data.get("status")
+    saved_at = data.get("saved_at")
+    if (not isinstance(cached, dict) or isinstance(saved_at, bool)
+            or not isinstance(saved_at, (int, float))):
+        return None, None
+    return cached, float(saved_at)
+
+
+def _ha_fetch_status() -> tuple[dict | None, str | None, float | None]:
+    """Fragt den Agenten; fällt bei Fehlern auf den zuletzt bekannten Stand zurück."""
+    try:
+        result = ha_ipc.call(HA_SOCKET, "status", {}, timeout=HA_IPC_TIMEOUT)
+    except ha_ipc.IpcClientError as exc:
+        cached, saved_at = _ha_last_known_status()
+        return cached, _ha_ipc_message(exc), saved_at
+    except Exception as exc:  # die Statusseite darf daran nicht scheitern
+        log.exception("HA-Statusabfrage fehlgeschlagen")
+        cached, saved_at = _ha_last_known_status()
+        return cached, f"HA-Statusabfrage fehlgeschlagen: {type(exc).__name__}: {exc}", saved_at
+    if not isinstance(result, dict):
+        cached, saved_at = _ha_last_known_status()
+        return cached, "Agent lieferte einen unerwarteten Status.", saved_at
+    now = time.time()
+    try:
+        set_setting("ha_last_status",
+                    json.dumps({"saved_at": now, "status": result}, ensure_ascii=False))
+    except sqlite3.Error:
+        log.warning("Letzter HA-Status konnte nicht gespeichert werden")
+    return result, None, now
+
+
+def _ha_stored_settings() -> tuple[ha_panel.HaPanelSettings | None, str | None]:
+    raw = get_setting("ha_settings", "")
+    if not raw:
+        return None, None
+    try:
+        return ha_panel.HaPanelSettings.from_json(raw), None
+    except (ValueError, TypeError) as exc:
+        return None, f"Gespeicherte HA-Einstellungen sind unlesbar: {exc}"
+
+
+def _ha_file_pair() -> tuple[tuple[NodeConfig, ClusterConfig] | None, str | None]:
+    if not (HA_CONFIG_DIR / "node.json").exists() and not (HA_CONFIG_DIR / "cluster.json").exists():
+        return None, None
+    try:
+        return ha_panel.read_config_files(HA_CONFIG_DIR), None
+    except (ha_panel.ConfigError, OSError, ValueError) as exc:
+        return None, f"Vorhandene HA-Konfigurationsdateien sind ungültig: {exc}"
+
+
+def _ha_default_values() -> dict[str, str]:
+    lan_cidr = ""
+    if LAN_CIDR.strip():
+        try:
+            lan_cidr = str(ipaddress.IPv4Network(LAN_CIDR.strip(), strict=False))
+        except ValueError:
+            lan_cidr = ""
+    return ha_panel.default_form_values(
+        lan_interface=LAN_DEV, tunnel_interface=DEV,
+        tunnel_file=str(TUNNEL_CONF), lan_cidr=lan_cidr,
+    )
+
+
+def _ha_config_defaults() -> tuple[dict[str, str], str | None]:
+    pair, file_error = _ha_file_pair()
+    if pair is not None:
+        node, cluster = pair
+        notice = ("Vorhandene Agent-Dateien gefunden. Die Felder der Gegen-Node sind mit den "
+                  "lokalen Werten vorbelegt – bitte prüfen. Beim Speichern übernimmt das Panel "
+                  "die Verwaltung der Dateien.")
+        return ha_panel.form_values_from_files(node, cluster), notice
+    return _ha_default_values(), file_error
+
+
+def _ha_values_from_form(form) -> dict[str, str]:
+    return {key: value for key, value in form.items() if isinstance(value, str)}
+
+
+def ha_sync_devices(ips: list[str]) -> None:
+    """Übernimmt die Panel-Geräteliste in ``cluster.devices`` (mit neuer Revision)."""
+    raw = get_setting("ha_settings", "")
+    if not raw:
+        return
+    try:
+        settings = ha_panel.HaPanelSettings.from_json(raw)
+    except ValidationError as exc:
+        raise PanelError(f"HA-Einstellungen sind unlesbar: {exc}") from exc
+    if list(settings.cluster.devices) == list(ips):
+        return
+    try:
+        cluster = settings.cluster.with_devices(ips, settings.cluster.revision + 1)
+        updated = ha_panel.HaPanelSettings(
+            local=settings.local, peer=settings.peer, cluster=cluster
+        )
+    except ValidationError as exc:
+        raise PanelError(f"HA-Konfiguration: {exc}") from exc
+    ha_panel.write_config_files(HA_CONFIG_DIR, updated)
+    try:
+        set_setting("ha_settings", updated.to_json())
+    except sqlite3.Error as exc:
+        try:
+            ha_panel.write_config_files(HA_CONFIG_DIR, settings)
+        except OSError:
+            log.exception("HA-Konfiguration konnte nach Datenbankfehler nicht zurückgeschrieben werden")
+        raise PanelError(f"HA-Einstellungen konnten nicht gespeichert werden: {exc}") from exc
+    log.info("HA-Konfiguration: Geräteliste übernommen, Revision %d", cluster.revision)
+
+
+def _ha_action_form(endpoint: str, label: str, *, field: tuple[str, str] | None = None,
+                    disabled: bool = False, secondary: bool = False) -> str:
+    hidden = f"<input type=hidden name=csrf_token value='{_esc(csrf_token())}'>"
+    if field is not None:
+        hidden += f"<input type=hidden name='{_esc(field[0])}' value='{_esc(field[1])}'>"
+    attributes = " class=secondary" if secondary else ""
+    if disabled:
+        attributes += " disabled"
+    return (
+        f"<form method=post action='{url_for(endpoint)}' style='display:inline'>{hidden}"
+        f"<button type=submit{attributes}>{_esc(label)}</button></form>"
+    )
+
+
+def _ha_input(name: str, label: str, value: str, *, kind: str = "text",
+              placeholder: str = "", hint: str = "", attrs: str = "") -> str:
+    placeholder_attr = f" placeholder='{_esc(placeholder)}'" if placeholder else ""
+    hint_html = f"<p class=small>{_esc(hint)}</p>" if hint else ""
+    return (
+        f"<label for='ha-{name}'>{_esc(label)}</label>"
+        f"<input id='ha-{name}' name='{name}' type='{kind}' value='{_esc(value)}'"
+        f"{placeholder_attr} {attrs}>{hint_html}"
+    )
+
+
+def _ha_config_card(status: dict | None, error: str | None,
+                    settings: ha_panel.HaPanelSettings | None) -> str:
+    out: list[str] = ["<div class=card><h2>Konfiguration</h2>"]
+    if settings is None:
+        out.append("<p>Im Panel ist noch keine HA-Konfiguration gespeichert.</p>")
+    else:
+        own = settings.cluster
+        out.append(
+            f"<p>Cluster <code>{_esc(own.cluster_id)}</code> · Revision <b>{own.revision}</b> · "
+            f"VIP <code>{_esc(own.vip)}</code> · VRID {own.vrid} · auto_return: "
+            f"{'ja' if own.auto_return else 'nein'}</p>"
+        )
+        out.append(
+            f"<p>Diese Node: <code>{_esc(settings.local.node_id)}</code> · "
+            f"{_esc(settings.local.physical_ip)} · Priorität {settings.local.base_priority}<br>"
+            f"Gegen-Node: <code>{_esc(settings.peer.node_id)}</code> · "
+            f"{_esc(settings.peer.physical_ip)} · Priorität {settings.peer.base_priority}</p>"
+        )
+        out.append(
+            f"<p>Geräte ({len(own.devices)}): {_esc(', '.join(own.devices) or 'keine')} · "
+            f"Probe-Ziele: {_esc(', '.join(target.url for target in own.probe_targets))}</p>"
+        )
+        if error is None and isinstance(status, dict):
+            cluster = _ha_mapping(status.get("cluster"))
+            agent_revision = cluster.get("revision")
+            if (agent_revision == own.revision
+                    and status.get("config_hash") == own.config_hash()):
+                out.append(
+                    f"<p style='color:#16794a'>Panel und Agent sind synchron (Revision "
+                    f"{own.revision}, Hash <code>{_esc(own.config_hash()[:16])}…</code>).</p>"
+                )
+            else:
+                out.append(
+                    f"<p style='color:#b42318'>Panel (Revision {own.revision}) und Agent "
+                    f"(Revision {_esc(agent_revision)}) sind nicht synchron. Der Agent liest "
+                    "die Dateien im nächsten Tick neu; sonst „Konfiguration neu laden“.</p>"
+                )
+    out.append("</div>")
+    return "".join(out)
+
+
+def _ha_status_body(status: dict | None, error: str | None, stamp: float | None,
+                    settings: ha_panel.HaPanelSettings | None,
+                    settings_error: str | None) -> str:
+    out: list[str] = [
+        "<h1>Hochverfügbarkeit (HA)</h1>",
+        f"<p><a class=btn href='{url_for('ha_config')}'>HA-Konfiguration bearbeiten</a></p>",
+    ]
+    if settings_error:
+        out.append(f"<div class='flash error'>{_esc(settings_error)}</div>")
+    if error:
+        suffix = (f" Angezeigt wird der zuletzt bekannte Stand vom {_ha_time(stamp)}."
+                  if stamp is not None else "")
+        out.append(f"<div class='flash error'>{_esc(error)}{_esc(suffix)}</div>")
+    if not isinstance(status, dict):
+        out.append("<div class=card><h2>Status</h2><p>Keine Statusdaten verfügbar. Läuft der "
+                   "Host-Agent und ist der Socket eingebunden?</p></div>")
+        out.append(_ha_config_card(None, error, settings))
+        return "".join(out)
+
+    cluster = _ha_mapping(status.get("cluster"))
+    health = _ha_mapping(status.get("health"))
+    priority = _ha_mapping(status.get("priority"))
+    errors = _ha_mapping(status.get("errors"))
+
+    out.append("<div class=card><h2>Status</h2><table>")
+    out.append(
+        f"<tr><th>Betrieb</th><td><b>{_esc(status.get('operating', '?'))}</b> – aktiviert: "
+        f"{_ha_ja(status.get('enabled'))}, Wartung: {_ha_ja(status.get('maintenance'))}</td></tr>"
+    )
+    out.append(
+        f"<tr><th>Rolle</th><td>angezeigt: <b>{_esc(status.get('display_role', '?'))}</b>, "
+        f"beobachtet: <b>{_esc(status.get('observed_role', '?'))}</b> "
+        f"(seit {_ha_time(status.get('role_since'))})</td></tr>"
+    )
+    out.append(
+        f"<tr><th>Gesundheit</th><td><b>{_esc(health.get('state', '?'))}</b> – Erfolge: "
+        f"{_esc(health.get('consecutive_success', '?'))}, Fehlschläge: "
+        f"{_esc(health.get('consecutive_failure', '?'))}, zuletzt geprüft: "
+        f"{_ha_time(health.get('last_checked_at'))}</td></tr>"
+    )
+    hold_text = "aktiv" if priority.get("hold_active") is True else "inaktiv"
+    out.append(
+        f"<tr><th>Priorität</th><td>Basis {_esc(priority.get('base', '?'))} · Gesundheit "
+        f"{_esc(priority.get('health_contribution', '?'))} · Haltebonus "
+        f"{_esc(priority.get('hold_contribution', '?'))} ({hold_text}) · "
+        f"<b>effektiv {_esc(priority.get('effective', '?'))}</b></td></tr>"
+    )
+    remaining = status.get("yield_remaining_seconds")
+    remaining_seconds = 0.0
+    if not isinstance(remaining, bool) and isinstance(remaining, (int, float)):
+        remaining_seconds = float(remaining)
+    if remaining_seconds > 0:
+        yield_text = (f"Manueller Wechsel läuft noch {_ha_number(remaining_seconds)} s "
+                      f"(bis {_ha_time(status.get('yield_until'))}).")
+    else:
+        yield_text = "keine Schonfrist aktiv"
+    out.append(f"<tr><th>Schonfrist</th><td>{_esc(yield_text)}</td></tr>")
+
+    last_probe = status.get("last_probe")
+    if isinstance(last_probe, dict):
+        checks = last_probe.get("checks")
+        checks = checks if isinstance(checks, list) else []
+        check_rows = ""
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            ok = check.get("ok") is True
+            if ok:
+                detail = (f"HTTP {check.get('http_status')} · "
+                          f"{_ha_number(check.get('latency_ms'))} ms")
+                colour = "#16794a"
+            else:
+                detail = str(check.get("error") or "fehlgeschlagen")
+                colour = "#b42318"
+            check_rows += (
+                f"<tr><td><code>{_esc(check.get('url', ''))}</code></td>"
+                f"<td style='color:{colour}'>{_esc(detail)}</td></tr>"
+            )
+        ok_text = "ok" if last_probe.get("ok") is True else "fehlgeschlagen"
+        probe_html = (
+            f"<b>{_esc(ok_text)}</b> ({len(checks)} Ziele), beendet "
+            f"{_ha_time(last_probe.get('finished_at'))}"
+            + (f"<table>{check_rows}</table>" if check_rows else "")
+        )
+        out.append(f"<tr><th>Letzte Probe</th><td>{probe_html}</td></tr>")
+    else:
+        out.append("<tr><th>Letzte Probe</th><td>noch keine</td></tr>")
+
+    for key, label in _HA_ERROR_LABELS:
+        message = errors.get(key)
+        if message:
+            value = f"<span style='color:#b42318'>{_esc(message)}</span>"
+        else:
+            value = "<span class=muted>–</span>"
+        out.append(f"<tr><th>Fehler {_esc(label)}</th><td>{value}</td></tr>")
+
+    transitions = status.get("transitions")
+    transitions = transitions if isinstance(transitions, list) else []
+    rows = "".join(
+        f"<tr><td>{_ha_time(item.get('at'))}</td><td>{_esc(item.get('previous', '?'))} → "
+        f"{_esc(item.get('current', '?'))}</td></tr>"
+        for item in transitions if isinstance(item, dict)
+    )
+    if rows:
+        out.append(f"<tr><th>Rollenwechsel</th><td><table>{rows}</table></td></tr>")
+    else:
+        out.append("<tr><th>Rollenwechsel</th><td>noch keine beobachtet</td></tr>")
+    out.append("</table></div>")
+
+    enabled = status.get("enabled") is True
+    maintenance = status.get("maintenance") is True
+    switch_allowed = (
+        enabled and not maintenance
+        and status.get("observed_role") == "MASTER"
+        and health.get("state") == "healthy"
+        and remaining_seconds <= 0
+    )
+    forms = [
+        _ha_action_form("ha_enable", "HA aktivieren"),
+        _ha_action_form("ha_disable", "HA deaktivieren", secondary=True),
+        _ha_action_form(
+            "ha_maintenance",
+            "Wartung beenden" if maintenance else "Wartung starten",
+            field=("active", "off" if maintenance else "on"),
+            disabled=not enabled,
+            secondary=True,
+        ),
+        _ha_action_form("ha_switch", "Manuell wechseln", disabled=not switch_allowed),
+        _ha_action_form("ha_reload", "Konfiguration neu laden", secondary=True),
+        _ha_action_form("ha_probe_now", "Probe jetzt auslösen", secondary=True),
+    ]
+    out.append("<div class=card><h2>Aktionen</h2><div class=actions>" + "".join(forms) + "</div>")
+    if not switch_allowed:
+        out.append("<p class=small>Manueller Wechsel ist derzeit nicht verfügbar: nur auf der "
+                   "gesunden Master-Node, ohne Wartung und ohne laufende Schonfrist. Maßgeblich "
+                   "ist immer die Antwort des Agenten (<code>invalid_state</code>).</p>")
+    out.append("<p class=small>Befehle gehen über den Unix-Socket an den Host-Agenten. "
+               "Fehlermeldungen des Agenten werden hier angezeigt.</p></div>")
+
+    out.append(_ha_config_card(status, error, settings))
+    return "".join(out)
+
+
+def _ha_config_body(values: dict[str, str], stored_revision: int | None,
+                    notice: str | None, error: str | None) -> str:
+    def v(key: str) -> str:
+        value = values.get(key, "")
+        return value if isinstance(value, str) else str(value)
+
+    clients = read_list()
+    devices_text = ", ".join(clients) if clients else "keine"
+    revision_text = str(stored_revision) if stored_revision is not None else "noch nicht gespeichert"
+    out: list[str] = ["<h1>HA-Konfiguration</h1>"]
+    out.append(f"<p><a class='btn secondary' href='{url_for('ha_status')}'>Zurück zum HA-Status</a></p>")
+    if error:
+        out.append(f"<div class='flash error'>{_esc(error)}</div>")
+    if notice:
+        out.append(f"<div class='flash'>{_esc(notice)}</div>")
+    out.append(
+        f"<p class=small>Gespeicherte Revision: <b>{_esc(revision_text)}</b>. Die Revision "
+        "erhöht sich automatisch bei jeder Änderung an Cluster-Feldern oder an der "
+        "Geräteliste; „erwartete Revision“ schützt vor gleichzeitigem Bearbeiten in zwei Tabs.</p>"
+    )
+    out.append(f"<form method=post action='{url_for('ha_config_save')}'>")
+    out.append(f"<input type=hidden name=csrf_token value='{_esc(csrf_token())}'>")
+    out.append(f"<input type=hidden name=expected_revision value='{_esc(v('expected_revision'))}'>")
+
+    out.append("<div class=card><h2>Diese Node</h2>")
+    out.append(_ha_input(
+        "local_node_id", "Node-ID dieser Node (32 Hex)", v("local_node_id"),
+        placeholder="leer = neue ID erzeugen",
+        hint="Eine neue Node-ID beginnt mit einem frischen Agent-Zustand.",
+    ))
+    out.append(_ha_input("local_physical_ip", "Physische IP dieser Node", v("local_physical_ip"),
+                         placeholder="192.168.10.11"))
+    out.append(_ha_input("local_lan_interface", "LAN-Interface", v("local_lan_interface"),
+                         placeholder="enp1s0"))
+    out.append(_ha_input("local_tunnel_interface", "Tunnel-Interface", v("local_tunnel_interface"),
+                         placeholder="awglan"))
+    out.append(_ha_input("local_tunnel_file",
+                         "Tunnel-Konfigurationsdatei (absoluter Pfad auf dieser Node)",
+                         v("local_tunnel_file"), placeholder="/config/awglan.conf"))
+    out.append(_ha_input("local_base_priority", "Basispriorität (61–150)",
+                         v("local_base_priority"), kind="number",
+                         attrs="min='61' max='150' step='1' required"))
+    out.append(_ha_input("local_lan_cidr", "LAN-CIDR", v("local_lan_cidr"),
+                         placeholder="192.168.10.0/24"))
+    out.append("</div>")
+
+    out.append("<div class=card><h2>Gegen-Node</h2>")
+    out.append("<p class=small>Node-lokale Angaben der anderen Node. Sie gehören in deren "
+               "eigene <code>node.json</code> und werden hier für die Paarungsprüfung und das "
+               "Peer-Paket verwendet.</p>")
+    out.append(_ha_input("peer_node_id", "Node-ID der Gegen-Node (32 Hex)", v("peer_node_id"),
+                         placeholder="leer = neue ID erzeugen"))
+    out.append(_ha_input("peer_physical_ip", "Physische IP der Gegen-Node", v("peer_physical_ip"),
+                         placeholder="192.168.10.12"))
+    out.append(_ha_input("peer_lan_interface", "LAN-Interface der Gegen-Node",
+                         v("peer_lan_interface"), placeholder="enp1s0"))
+    out.append(_ha_input("peer_tunnel_interface", "Tunnel-Interface der Gegen-Node",
+                         v("peer_tunnel_interface"), placeholder="awglan"))
+    out.append(_ha_input("peer_tunnel_file", "Tunnel-Konfigurationsdatei der Gegen-Node",
+                         v("peer_tunnel_file"), placeholder="/config/awglan.conf"))
+    out.append(_ha_input("peer_base_priority", "Basispriorität der Gegen-Node (61–150)",
+                         v("peer_base_priority"), kind="number",
+                         attrs="min='61' max='150' step='1' required",
+                         hint="Muss sich von der Basispriorität dieser Node unterscheiden."))
+    out.append("<p class=small>Beide Nodes verwenden dasselbe LAN-CIDR.</p></div>")
+
+    out.append("<div class=card><h2>Cluster</h2>")
+    out.append(_ha_input("cluster_id", "Cluster-ID (32 Hex)", v("cluster_id"),
+                         placeholder="leer = neue ID erzeugen",
+                         hint="Leer erzeugt eine neue Cluster-ID; beide Nodes brauchen dieselbe."))
+    out.append(_ha_input("vip", "Virtuelle IP (VIP)", v("vip"), placeholder="192.168.10.200",
+                         hint="Muss im LAN liegen; weder Node- noch Peer-IP noch Geräte-IP."))
+    out.append(_ha_input("vrid", "VRID (1–255)", v("vrid"), kind="number",
+                         attrs="min='1' max='255' step='1' required"))
+    out.append(
+        "<label for='ha-probe_targets'>Probe-Ziele (eine URL pro Zeile)</label>"
+        f"<textarea id='ha-probe_targets' name='probe_targets' rows='4' spellcheck=false>"
+        f"{_esc(v('probe_targets'))}</textarea>"
+        "<p class=small>Optional erwarteter Textinhalt nach <code>|</code>: "
+        "<code>https://beispiel.test/health | ok</code>. Eine Probe-Runde ist nur ok, wenn "
+        "alle Ziele ok sind (1–8 Ziele).</p>"
+    )
+    out.append(_ha_input("probe_interval", "Probe-Intervall in Sekunden (0,25–60)",
+                         v("probe_interval"), kind="number",
+                         attrs="min='0.25' max='60' step='0.05'"))
+    out.append(_ha_input("probe_timeout", "Probe-Timeout in Sekunden (0,1–30)",
+                         v("probe_timeout"), kind="number",
+                         attrs="min='0.1' max='30' step='0.05'"))
+    out.append(_ha_input("probe_fall", "Probe-Fall: Fehlschläge bis unhealthy (1–20)",
+                         v("probe_fall"), kind="number", attrs="min='1' max='20' step='1'"))
+    out.append(_ha_input("probe_rise", "Probe-Rise: Erfolge bis healthy (1–20)",
+                         v("probe_rise"), kind="number", attrs="min='1' max='20' step='1'"))
+    out.append(_ha_input("advert_int", "VRRP-Werbeintervall in Sekunden (0,2–10)",
+                         v("advert_int"), kind="number",
+                         attrs="min='0.2' max='10' step='0.05'"))
+    out.append(_ha_input("switch_hold_seconds", "Schonfrist nach manuellem Wechsel (5–300 s)",
+                         v("switch_hold_seconds"), kind="number",
+                         attrs="min='5' max='300' step='1'"))
+    checked = " checked" if v("auto_return").strip().lower() in {"1", "on", "true", "yes"} else ""
+    out.append("<label for='ha-auto_return'>Automatische Rückkehr (auto_return)</label>"
+               f"<input id='ha-auto_return' type='checkbox' name='auto_return' value='1'{checked}>")
+    out.append("<p class=small>Ohne automatische Rückkehr bleibt ein gesunder Master mit "
+               "Haltebonus, bis er manuell oder durch Krankheit abgelöst wird.</p>")
+    out.append(
+        f"<p><b>Geräte aus der Panel-Geräteliste ({len(clients)}):</b> {_esc(devices_text)}</p>"
+        "<p class=small><code>cluster.devices</code> wird automatisch aus der Geräteliste "
+        "abgeleitet. Wird ein Gerät hinzugefügt oder entfernt, schreibt das Panel "
+        "<code>cluster.json</code> mit erhöhter Revision neu. Node- und Peer-IP dürfen "
+        "nicht als Gerät eingetragen sein.</p>"
+    )
+    out.append("</div>")
+    out.append("<p><button type=submit>Konfiguration prüfen und speichern</button></p></form>")
+
+    out.append("<div class=card><h2>Peer-Paket für die Gegen-Node</h2>")
+    out.append("<p class=small>Die Gegen-Node braucht ihre eigene <code>node.json</code> und "
+               "dieselbe <code>cluster.json</code>. Das Paket enthält die Gegen-Node als lokale "
+               "Node, diese Node als Peer und die Cluster-Konfiguration. Auf der Gegen-Node "
+               "unter „HA-Konfiguration“ importieren; dort werden die Dateien atomar geschrieben. "
+               "Die Geräteliste der Gegen-Node muss zur Cluster-Geräteliste passen.</p>")
+    if stored_revision is not None:
+        out.append(f"<p><a class=btn href='{url_for('ha_peer_bundle')}'>Peer-Paket herunterladen</a></p>")
+    else:
+        out.append("<p class=muted>Zuerst die Konfiguration speichern, dann steht das Peer-Paket bereit.</p>")
+    out.append(
+        f"<form method=post action='{url_for('ha_import')}' enctype='multipart/form-data'>"
+        f"<input type=hidden name=csrf_token value='{_esc(csrf_token())}'>"
+        "<label for='ha-bundle'>Peer-Paket einfügen</label>"
+        "<textarea id='ha-bundle' name='bundle' rows='4' spellcheck=false></textarea>"
+        "<label for='ha-bundle_file'>… oder JSON-Datei auswählen</label>"
+        "<input id='ha-bundle_file' type='file' name='bundle_file' accept='.json,application/json'>"
+        "<p><button type=submit class=secondary>Peer-Paket übernehmen</button></p></form></div>"
+    )
+    return "".join(out)
+
+
+def _ha_config_response(values: dict[str, str], stored_revision: int | None, *,
+                        notice: str | None = None, error: str | None = None,
+                        status_code: int = 200):
+    body = _ha_config_body(values, stored_revision, notice, error)
+    return render_template_string(page("HA-Konfiguration", body)), status_code
+
+
+@app.get("/ha")
+def ha_status():
+    status, error, stamp = _ha_fetch_status()
+    settings, settings_error = _ha_stored_settings()
+    body = _ha_status_body(status, error, stamp, settings, settings_error)
+    return render_template_string(page("Hochverfügbarkeit", body))
+
+
+@app.get("/ha/config")
+def ha_config():
+    settings, settings_error = _ha_stored_settings()
+    notice: str | None = None
+    if settings is not None:
+        values = ha_panel.form_values(settings)
+        cached, _stamp = _ha_last_known_status()
+        if cached is not None:
+            cached_cluster = _ha_mapping(cached.get("cluster"))
+            if cached_cluster.get("revision") != settings.cluster.revision:
+                notice = (f"Der zuletzt bekannte Agent-Status meldet Revision "
+                          f"{cached_cluster.get('revision')}; im Panel ist Revision "
+                          f"{settings.cluster.revision} gespeichert. Der Agent liest die Dateien "
+                          "im nächsten Tick neu; sonst „Konfiguration neu laden“.")
+        clients = read_list()
+        if list(settings.cluster.devices) != clients:
+            extra = (f"Die Geräteliste des Panels ({len(clients)} Einträge) weicht von "
+                     f"cluster.devices ({len(settings.cluster.devices)} Einträge) ab. Beim "
+                     "Speichern wird die aktuelle Geräteliste übernommen; die Revision steigt dann.")
+            notice = f"{notice} {extra}" if notice else extra
+    else:
+        values, notice = _ha_config_defaults()
+    return _ha_config_response(
+        values, settings.cluster.revision if settings is not None else None,
+        notice=notice, error=settings_error,
+    )
+
+
+@app.post("/ha/config")
+def ha_config_save():
+    with STATE_LOCK:
+        settings, settings_error = _ha_stored_settings()
+        previous = settings.cluster if settings is not None else None
+        if previous is None:
+            pair, _file_error = _ha_file_pair()
+            if pair is not None:
+                previous = pair[1]
+        submitted = _ha_values_from_form(request.form)
+        expected_raw = (submitted.get("expected_revision") or "").strip()
+        current_revision = previous.revision if previous is not None else 0
+        if expected_raw:
+            try:
+                expected = int(expected_raw)
+            except ValueError:
+                expected = -1
+            if expected != current_revision:
+                message = (f"Die HA-Konfiguration wurde zwischenzeitlich geändert (erwartete "
+                           f"Revision {expected_raw}, aktuell {current_revision}). Bitte die "
+                           "Seite neu laden und erneut speichern.")
+                return _ha_config_response(submitted, current_revision if previous else None,
+                                           error=message, status_code=409)
+        try:
+            new_settings = ha_panel.form_to_settings(
+                submitted, devices=read_list(), previous_cluster=previous
+            )
+        except ValidationError as exc:
+            return _ha_config_response(
+                submitted, previous.revision if previous is not None else None,
+                error=f"Konfiguration nicht gespeichert: {exc}", status_code=400,
+            )
+        try:
+            changed = ha_panel.write_config_files(HA_CONFIG_DIR, new_settings)
+        except OSError as exc:
+            log.exception("HA-Konfigurationsdateien konnten nicht geschrieben werden")
+            return _ha_config_response(
+                submitted, previous.revision if previous is not None else None,
+                error=f"Konfigurationsdateien konnten nicht geschrieben werden: {exc}",
+                status_code=500,
+            )
+        try:
+            set_setting("ha_settings", new_settings.to_json())
+        except sqlite3.Error as exc:
+            log.exception("HA-Einstellungen konnten nicht gespeichert werden")
+            if settings is not None:
+                try:
+                    ha_panel.write_config_files(HA_CONFIG_DIR, settings)
+                except OSError:
+                    log.exception("HA-Dateien konnten nach Datenbankfehler nicht zurückgeschrieben werden")
+            return _ha_config_response(
+                submitted, previous.revision if previous is not None else None,
+                error=f"HA-Einstellungen konnten nicht in der Datenbank gespeichert werden: {exc}",
+                status_code=500,
+            )
+    if changed:
+        flash(f"HA-Konfiguration gespeichert (Revision {new_settings.cluster.revision}).")
+    else:
+        flash("Keine Änderungen – Revision bleibt unverändert.")
+    return redirect(url_for("ha_config"))
+
+
+def _ha_run_action(command: str, args: dict | None, success: str):
+    try:
+        ha_ipc.call(HA_SOCKET, command, args or {}, timeout=HA_IPC_TIMEOUT)
+    except ha_ipc.IpcClientError as exc:
+        flash(_ha_ipc_message(exc), "error")
+    except Exception as exc:
+        log.exception("HA-Befehl %s fehlgeschlagen", command)
+        flash(f"HA-Befehl fehlgeschlagen: {type(exc).__name__}: {exc}", "error")
+    else:
+        flash(success)
+    return redirect(url_for("ha_status"))
+
+
+@app.post("/ha/enable")
+def ha_enable():
+    return _ha_run_action("enable", None, "HA aktiviert.")
+
+
+@app.post("/ha/disable")
+def ha_disable():
+    return _ha_run_action("disable", None, "HA deaktiviert.")
+
+
+@app.post("/ha/maintenance")
+def ha_maintenance():
+    raw = (request.form.get("active") or "").strip().lower()
+    if raw not in ("on", "off", "true", "false", "1", "0"):
+        flash("Ungültiger Wartungswert.", "error")
+        return redirect(url_for("ha_status"))
+    active = raw in ("on", "true", "1")
+    return _ha_run_action(
+        "maintenance", {"active": active},
+        "Wartung aktiviert." if active else "Wartung beendet.",
+    )
+
+
+@app.post("/ha/switch")
+def ha_switch():
+    return _ha_run_action("switch", None, "Manueller Wechsel ausgelöst.")
+
+
+@app.post("/ha/reload")
+def ha_reload():
+    return _ha_run_action("reload", None, "Konfiguration neu geladen.")
+
+
+@app.post("/ha/probe-now")
+def ha_probe_now():
+    return _ha_run_action("probe_now", None, "Probe ausgelöst.")
+
+
+@app.get("/ha/peer-bundle")
+def ha_peer_bundle():
+    settings, settings_error = _ha_stored_settings()
+    if settings is None:
+        flash(settings_error or "Noch keine HA-Konfiguration gespeichert – Peer-Paket nicht verfügbar.",
+              "error")
+        return redirect(url_for("ha_config"))
+    return Response(
+        ha_panel.peer_bundle_json(settings), mimetype="application/json",
+        headers={"Content-Disposition": "attachment; filename=\"awg-ha-peer-bundle.json\""},
+    )
+
+
+@app.post("/ha/import")
+def ha_import():
+    upload = request.files.get("bundle_file")
+    text = ""
+    upload_error: str | None = None
+    if upload and upload.filename:
+        try:
+            text = upload.read().decode("utf-8")
+        except UnicodeDecodeError:
+            upload_error = "Die Peer-Paket-Datei ist kein gültiges UTF-8."
+    if not text.strip():
+        text = request.form.get("bundle", "")
+
+    def render_error(message: str):
+        current, _current_error = _ha_stored_settings()
+        if current is not None:
+            values = ha_panel.form_values(current)
+            revision = current.cluster.revision
+        else:
+            values, _notice = _ha_config_defaults()
+            revision = None
+        return _ha_config_response(values, revision, error=message, status_code=400)
+
+    if upload_error:
+        return render_error(upload_error)
+    if not text.strip():
+        return render_error("Bitte ein Peer-Paket einfügen oder eine JSON-Datei auswählen.")
+    with STATE_LOCK:
+        try:
+            imported = ha_panel.parse_peer_bundle(text)
+        except ValidationError as exc:
+            return render_error(f"Peer-Paket nicht übernommen: {exc}")
+        try:
+            ha_panel.write_config_files(HA_CONFIG_DIR, imported)
+            set_setting("ha_settings", imported.to_json())
+        except (OSError, sqlite3.Error) as exc:
+            log.exception("Peer-Paket konnte nicht gespeichert werden")
+            return render_error(f"Peer-Paket konnte nicht gespeichert werden: {exc}")
+    flash(f"Peer-Paket übernommen (Revision {imported.cluster.revision}).")
+    if list(imported.cluster.devices) != read_list():
+        flash("Achtung: Die Geräteliste dieses Panels weicht von cluster.devices ab. Beim "
+              "nächsten Speichern oder Gerätewechsel wird die aktuelle Liste übernommen und "
+              "die Revision erhöht.")
+    return redirect(url_for("ha_config"))
 
 
 def sampler_loop() -> None:

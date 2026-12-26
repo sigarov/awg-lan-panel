@@ -1,5 +1,5 @@
 [![CI](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml)
-# AWG LAN Panel 2.1.2 (Deutsch)
+# AWG LAN Panel 2.2.0 (Deutsch)
 
 [English documentation](README.md) · [Quellcode](https://github.com/sigarov/awg-lan-panel) · [Änderungen](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
 
@@ -26,16 +26,16 @@ Das veröffentlichte Image liegt unter
 **[sigarov/awg-lan-panel](https://hub.docker.com/r/sigarov/awg-lan-panel)**:
 
 ```bash
-docker pull sigarov/awg-lan-panel:2.1.2
+docker pull sigarov/awg-lan-panel:2.2.0
 # oder der aktuelle Stand:
 docker pull sigarov/awg-lan-panel:latest
 ```
 
-Die feste Tag-Version `2.1.2` entspricht dem Inhalt von `latest` zum
-Veröffentlichungszeitpunkt. Die früheren Tags `1.0.0`–`1.0.3` bleiben
+Die feste Tag-Version `2.2.0` entspricht dem Inhalt von `latest` zum
+Veröffentlichungszeitpunkt. Die früheren Tags `1.0.0`–`2.1.2` bleiben
 unverändert erreichbar. Die mitgelieferte `compose.yaml` verwendet das
 Docker-Hub-Image (kein lokaler Build nötig). Wer aus dem Quellcode bauen will:
-`docker build -t sigarov/awg-lan-panel:2.1.2 .`
+`docker build -t sigarov/awg-lan-panel:2.2.0 .`
 
 ## Funktionen
 
@@ -66,6 +66,11 @@ Docker-Hub-Image (kein lokaler Build nötig). Wer aus dem Quellcode bauen will:
   Internet läuft weiter durch den Tunnel.
 - **Verbindung reparieren:** Regeln neu anwenden, Verbindungsdaten des Geräts
   bereinigen und ARP-Eintrag auffrischen.
+- **Optionaler HA-Betrieb (ab 2.2.0):** Host-Agent mit Keepalived,
+  gewichteten Track-Dateien (Health, Haltebonus, Inhibit), HTTPS-Probe durch
+  den Tunnel, HA-Seite mit Status, Konfiguration und Aktionen sowie
+  Peer-Paket für die zweite Node. Details und Abnahmestand im Abschnitt
+  [Hochverfügbarkeit](#hochverfügbarkeit-ha-optional).
 - Waitress statt Flask-Entwicklungsserver, CSRF-Schutz, Security-Header,
   Docker-Healthcheck, gepinnte Python-Pakete.
 
@@ -115,6 +120,74 @@ Hosts).
 Beim Speichern wird die `awglan`-Schnittstelle mit der neuen Konfiguration neu
 angelegt. Die verwalteten Routing- und NAT-Regeln werden idempotent ergänzt.
 
+## Hochverfügbarkeit (HA, optional)
+
+Ab Version 2.2.0 gibt es einen optionalen HA-Betrieb für zwei Linux-Hosts im
+selben LAN: Keepalived verwaltet eine gemeinsame VRRP-VIP; die gesunde,
+aktivierte Master-Node besitzt sie. Der Host-Agent in [`ha/`](ha/) prüft den
+Tunnel per HTTPS-Probe und steuert Keepalived über gewichtete Track-Dateien.
+Konfiguration, Status und Aktionen (Aktivieren/Deaktivieren, Wartung, Wechsel,
+Reload, Sofort-Probe) liegen auf der Seite **HA** im Panel.
+
+Voraussetzungen je Node: Linux mit systemd, `keepalived`, `iproute2` und
+Python ≥ 3.10 (abgenommen mit Ubuntu 26.04.1 LTS und Keepalived 2.3.4; die
+Docker-Probe nutzt Keepalived 2.2.7), Root-Rechte (für `SO_BINDTODEVICE`,
+`SO_MARK`, `ip rule` und Keepalived) sowie dieselbe Tunnel-Tabelle wie das
+Panel (`AWG_TABLE`, Standard `100`; `--tunnel-table 100` in der Unit).
+
+Die mitgelieferte [`compose.yaml`](compose.yaml) enthält bereits die beiden
+Host-Bind-Mounts und die `AWG_HA_*`-Variablen des Panels. Zum Einrichten:
+
+1. Dieses Repository (mindestens `ha/`) nach `/opt/awg-lan-panel-ha` legen
+   (Eigentümer root) und Keepalived sowie iproute2 installieren:
+   `sudo apt-get install keepalived iproute2`.
+2. Die Unit installieren, systemd Keepalived nicht selbst starten lassen und
+   den Agenten aktivieren:
+   ```bash
+   sudo cp ha/deploy/awg-lan-panel-ha-agent.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl disable keepalived    # nicht maskieren: der Agent startet/lädt sie
+   sudo systemctl enable --now awg-lan-panel-ha-agent
+   ```
+   Der Agent schreibt zuerst die Track-Dateien und startet bzw. lädt
+   Keepalived danach, deshalb muss `keepalived.service` `disabled` sein. Die
+   Zieldatei `/etc/keepalived/keepalived.conf` wird vollständig vom Agenten
+   verwaltet.
+3. Auf der ersten Node **HA → HA-Konfiguration bearbeiten** öffnen und beide
+   Nodes sowie den Cluster eintragen (VIP, VRID, Probe-Ziele,
+   Basisprioritäten, Timings, `auto_return`, LAN-/Tunnel-Interfaces, …) und
+   speichern. Die Geräteliste wird aus dem Panel abgeleitet; `/add` und `/del`
+   erhöhen `cluster.revision`. Das **Peer-Paket** herunterladen und auf der
+   zweiten Node importieren (dort wird die Gegen-Node zur lokalen Node); auf
+   beiden Panels dieselbe Geräteliste sicherstellen.
+4. Beide Nodes lesen `node.json` und `cluster.json` aus
+   `/etc/awg-lan-panel-ha` in jedem Tick (das Panel schreibt sie über den
+   Bind-Mount dorthin). HA im Panel mit **enable** aktivieren (oder
+   `python3 -m ha.ctl enable`). Die Seite zeigt Rolle, Health/Probe, Priorität,
+   Schonfrist und die letzten Rollenwechsel.
+
+Agent-Zustand liegt unter `/var/lib/awg-lan-panel-ha` und
+`/run/awg-lan-panel-ha` (Status, Track-Dateien, Rollen-Ereignisse); der Socket
+ist `/run/awg-ha-panel/agent.sock` (0600). Das Panel schreibt seine
+Konfiguration im Container nach `/config/ha` = `/etc/awg-lan-panel-ha` auf
+dem Host. Weitere Details stehen in [`ha/deploy/README.md`](ha/deploy/README.md);
+die Container-Probe ist in [`probe-docker/README.md`](probe-docker/README.md)
+beschrieben.
+
+Stand der Abnahme:
+
+- Echte Ubuntu-26.04-Hardware mit einer Node, echtem AmneziaWG-Tunnel und
+  Keepalived 2.3.4: HTTPS-Probe durch den Tunnel (HTTP 204), VIP,
+  `auto_return` an/aus, Wartung, disable/enable, Wechsel, Reload, Sofort-Probe,
+  Geräte-Revision sowie Agent- und Host-Neustart (2×) bestätigt.
+- Die vollständige **Zwei-Node-Failover-Matrix auf zwei realen Hosts ist noch
+  offen**; die Gegen-Node war bei der Abnahme nur ein Platzhalterprofil. Die
+  Zwei-Container-Probe in `probe-docker/` und die Unit-Tests bestehen.
+- Ein automatischer Abgleich von Geräteliste/Revision zwischen zwei Panels
+  fehlt noch: Peer-Paket importieren und die Gerätelisten gleich halten.
+- HA ist nur für IPv4 vorgesehen, der Agent läuft als root und verwaltet die
+  komplette Keepalived-Konfigurationsdatei.
+
 ## Umgebungsvariablen (Compose)
 
 Die mitgelieferte `.env.example` dokumentiert die wichtigsten Werte; eine
@@ -134,6 +207,9 @@ Die mitgelieferte `.env.example` dokumentiert die wichtigsten Werte; eine
 | `PANEL_SECRET` | leer | optionaler Session-Schlüssel; leer = zufällig je Start |
 | `PANEL_COOKIE_SECURE` | `0` | `1` hinter HTTPS-Proxy |
 | `LOG_LEVEL` | `INFO` | Logstufe |
+| `AWG_HA_SOCKET` | `/run/awg-ha-panel/agent.sock` | Unix-Socket des HA-Host-Agenten (in Compose gesetzt) |
+| `AWG_HA_CONFIG_DIR` | `/config/ha` | Ziel für `node.json`/`cluster.json`; Compose bindet es auf `/etc/awg-lan-panel-ha` |
+| `AWG_HA_TIMEOUT` | `5` | Zeitlimit in Sekunden für HA-Agent-Aufrufe |
 
 Die Daten liegen in `/config` (Bind-Mount `./config`). Die alten Variablen
 `PANEL_USER`/`PANEL_PASS` werden nicht mehr verwendet.
@@ -185,7 +261,9 @@ Die Tests decken u. a. ab: echte `awg-router`-Konfigurationsstruktur und
 Parser, Sicherheitsfilter, Schlüsseldatei, Login `admin/admin`, optionale
 Passwortänderung, CSRF, Client-Konfigurationsseite, Tages-/7-/30-Gesamtsummen,
 Zählerdifferenzen, Tunnel-Rollback, Text- und Datei-Upload sowie die erzeugten
-Routing-/Zählerbefehle. Die Testsuite mockt die externen Netzwerkbefehle.
+Routing-/Zählerbefehle. Die HA-Erweiterung ist durch `tests_ha/` und
+`tests/test_ha_panel.py` abgedeckt. Die Testsuite mockt die externen
+Netzwerkbefehle.
 Zusätzlich wurde das Image in einem isolierten Bridge-Netzwerk mit einer
 Dummy-`.conf` getestet: `awg-quick` legte `awglan` an, Tabellen-Route,
 LAN-Ausnahme, `ip rule` und iptables-Zählerkette wurden geprüft.
@@ -196,7 +274,7 @@ LAN-Ausnahme, `ip rule` und iptables-Zählerkette wurden geprüft.
   `main` und bei Pull Requests auf Python 3.12 und 3.14 aus.
 - [`Docker image`](.github/workflows/docker-image.yml) baut das
   `linux/amd64`-Image bei Pull Requests und Pushes auf `main`, ohne es zu
-  veröffentlichen. Ein Versions-Tag wie `v2.1.3` veröffentlicht den passenden
+  veröffentlichen. Ein Versions-Tag wie `v2.2.1` veröffentlicht den passenden
   Image-Tag auf Docker Hub und aktualisiert `latest` für stabile Versionen.
 - Der Docker-Workflow kann auch manuell gestartet werden. Standardmäßig baut
   er nur; mit `publish=true` und einem Docker-`tag` veröffentlicht er genau

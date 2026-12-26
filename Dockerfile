@@ -28,6 +28,8 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py ./
+# Gemeinsame HA-Modelle und der IPC-Client für die Panel-Anbindung.
+COPY ha/ ./ha/
 
 EXPOSE 8080
 

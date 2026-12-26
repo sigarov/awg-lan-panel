@@ -1,0 +1,70 @@
+name: awg-ha-probe
+
+x-node: &node
+  image: awg-ha-probe:base
+  cap_add:
+    - NET_ADMIN
+    - NET_RAW
+  volumes:
+    - ..:/repo:ro
+  working_dir: /repo
+  restart: "no"
+
+services:
+  node-a:
+    <<: *node
+    container_name: awg-ha-probe-a
+    hostname: awg-ha-probe-a
+    environment:
+      NODE_ROLE: a
+      NODE_IP: 10.77.0.11
+      PEER_IP: 10.77.0.12
+      TUNNEL_IP: 10.88.0.11
+      TUNNEL_GATEWAY: 10.88.0.1
+      LAN_CIDR: 10.77.0.0/24
+      VIP: 10.77.0.100
+      AUTO_RETURN: "0"
+      PROBE_URL: https://www.google.com/generate_204
+      SWITCH_HOLD_SECONDS: "15"
+    command: ["python3", "/repo/probe-docker/container_main.py"]
+    networks:
+      lan:
+        ipv4_address: 10.77.0.11
+      wan:
+        ipv4_address: 10.88.0.11
+
+  node-b:
+    <<: *node
+    container_name: awg-ha-probe-b
+    hostname: awg-ha-probe-b
+    environment:
+      NODE_ROLE: b
+      NODE_IP: 10.77.0.12
+      PEER_IP: 10.77.0.11
+      TUNNEL_IP: 10.88.0.12
+      TUNNEL_GATEWAY: 10.88.0.1
+      LAN_CIDR: 10.77.0.0/24
+      VIP: 10.77.0.100
+      AUTO_RETURN: "0"
+      PROBE_URL: https://www.google.com/generate_204
+      SWITCH_HOLD_SECONDS: "15"
+    command: ["python3", "/repo/probe-docker/container_main.py"]
+    networks:
+      lan:
+        ipv4_address: 10.77.0.12
+      wan:
+        ipv4_address: 10.88.0.12
+
+networks:
+  lan:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.77.0.0/24
+          gateway: 10.77.0.1
+  wan:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.88.0.0/24
+          gateway: 10.88.0.1
