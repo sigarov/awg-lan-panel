@@ -36,6 +36,7 @@ docker pull sigarov/awg-lan-panel:latest
 - `linux/amd64`
 - Based on Ubuntu 26.04; includes `amneziawg-tools` 3.1 (`awg`, `awg-quick`),
   `iproute2`, `iptables`, `conntrack`, Python 3.14, Flask and Waitress
+- Current digest: `sha256:812c88b73f30a6a5ab63c383c28b1f0deb08a4241523ccb5e3f3c6e21367a8c3`
 - `2.2.0` is pinned; `latest` currently points to the same image
 - Older tags `1.0.0`–`2.1.2` remain available (`2.1.2` and earlier without HA)
 

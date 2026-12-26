@@ -23,7 +23,8 @@
   nachdem die Track-Dateien existieren.
 - **Docker-Image:** `sigarov/awg-lan-panel:2.2.0` und `latest` enthalten `ha/`;
   `compose.yaml` nutzt 2.2.0 und bringt die HA-Bind-Mounts sowie
-  `AWG_HA_SOCKET`/`AWG_HA_CONFIG_DIR` mit.
+  `AWG_HA_SOCKET`/`AWG_HA_CONFIG_DIR` mit. Digest von `2.2.0` und `latest`:
+  `sha256:812c88b73f30a6a5ab63c383c28b1f0deb08a4241523ccb5e3f3c6e21367a8c3`.
 - **Tests:** 358 Tests gesammelt; `356 passed, 2 skipped` auf Windows bzw.
   `357 passed, 1 skipped` auf Linux (AF_UNIX-Tests). Die CI führt die gesamte
   Suite inklusive der HA-Tests aus. Die selbstsignierten TLS-Fixtures der
