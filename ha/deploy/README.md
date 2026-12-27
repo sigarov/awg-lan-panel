@@ -133,6 +133,10 @@ und bleibt offen. Details unter „Reale Abnahme“ und in
   `role-events.jsonl`; der Agent liest sie über einen persistierten Offset,
   speichert die letzten 64 Rollenwechsel in `state.json`.
 - Beim Beenden wird `inhibit.track=1` geschrieben (Node geht in `FAULT`).
+  Die Unit setzt dafür `RuntimeDirectoryPreserve=yes`: Ohne das entfernt
+  systemd `/run/awg-lan-panel-ha` beim Stoppen, Keepalived verliert die
+  Track-Datei und bleibt als MASTER mit VIP stehen (Befund 2026-12-27 im
+  Zwei-Node-Aufbau).
 - Probe-Regel wird nur hinzugefügt, wenn sie fehlt; Fehler stehen unter
   `status.errors.routing`, Wiederholung nach 5 s.
 

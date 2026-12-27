@@ -919,3 +919,4 @@ def test_docker_packaging_contains_ha_and_wires_socket_and_config(tmp_path):
     unit = (root / "ha" / "deploy" / "awg-lan-panel-ha-agent.service").read_text(encoding="utf-8")
     assert "--socket /run/awg-ha-panel/agent.sock" in unit
     assert "RuntimeDirectory=awg-ha-panel awg-lan-panel-ha" in unit
+    assert "RuntimeDirectoryPreserve=yes" in unit

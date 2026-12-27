@@ -34,6 +34,9 @@ RestartSec=2
 # awg-lan-panel-ha: Track-Dateien, Keepalived-Digest und Rollen-Ereignisse.
 RuntimeDirectory=awg-ha-panel awg-lan-panel-ha
 RuntimeDirectoryMode=0700
+# inhibit.track darf beim Stoppen nicht mit dem Verzeichnis verschwinden, sonst
+# läuft Keepalived als MASTER weiter und gibt die VIP nicht frei (2026-12-27).
+RuntimeDirectoryPreserve=yes
 StateDirectory=awg-lan-panel-ha
 StateDirectoryMode=0700
 # Root ist nötig für SO_BINDTODEVICE/SO_MARK und die ip-Policy-Regel.
