@@ -50,6 +50,8 @@ services:
       VIP: 10.77.0.100
       AUTO_RETURN: "${AUTO_RETURN:-0}"
       PROBE_URL: ${PROBE_URL:-http://health.test:8000/generate_204}
+      # Nur Testpfad: privates IPv4-Ziel erlauben (Tunnel-Nachweis entfällt).
+      HA_PROBE_ALLOW_PRIVATE: "1"
       SWITCH_HOLD_SECONDS: "15"
     command: ["python3", "/repo/probe-docker/container_main.py"]
     networks:
@@ -72,6 +74,8 @@ services:
       VIP: 10.77.0.100
       AUTO_RETURN: "${AUTO_RETURN:-0}"
       PROBE_URL: ${PROBE_URL:-http://health.test:8000/generate_204}
+      # Nur Testpfad: privates IPv4-Ziel erlauben (Tunnel-Nachweis entfällt).
+      HA_PROBE_ALLOW_PRIVATE: "1"
       SWITCH_HOLD_SECONDS: "15"
     command: ["python3", "/repo/probe-docker/container_main.py"]
     networks:
