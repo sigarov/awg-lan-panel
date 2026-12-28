@@ -30,7 +30,8 @@
 - **Tests:** Auf Windows `364 passed, 2 skipped` (AF_UNIX-Tests); CI unter
   Linux mit Python 3.12 und 3.14.
 - **Docker-Image:** `sigarov/awg-lan-panel:2.2.1` und `latest` enthalten diesen
-  Stand; `compose.yaml` verwendet 2.2.1.
+  Stand; `compose.yaml` verwendet 2.2.1. Digest von `2.2.1` und `latest`:
+  `sha256:6962fe4dc037078609f755a1f2f7fbe8d4ffda9f0627c79a163f8545c3128253`.
 
 ## 2.2.0 – Hochverfügbarkeit (HA)
 

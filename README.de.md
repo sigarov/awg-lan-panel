@@ -47,8 +47,8 @@ unverändert erreichbar. Die mitgelieferte `compose.yaml` verwendet das
 Docker-Hub-Image (kein lokaler Build nötig). Wer aus dem Quellcode bauen will:
 `docker build -t sigarov/awg-lan-panel:2.2.1 .`
 
-Aktueller Digest von `2.2.1` und `latest`: siehe
-[Docker-Hub-Tags](https://hub.docker.com/r/sigarov/awg-lan-panel/tags).
+Aktueller Digest von `2.2.1` und `latest`:
+`sha256:6962fe4dc037078609f755a1f2f7fbe8d4ffda9f0627c79a163f8545c3128253`.
 
 ## Funktionen
 
