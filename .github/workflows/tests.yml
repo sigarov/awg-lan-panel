@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   pytest:
     name: pytest (Python ${{ matrix.python-version }})
@@ -42,6 +46,9 @@ jobs:
     name: E2E probe (Keepalived, offline, auto_return 0+1)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      COMPOSE_PROJECT_NAME: awg-ha-probe-${{ github.run_id }}-${{ github.run_attempt }}
+      VIP_TIMEOUT: "30"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

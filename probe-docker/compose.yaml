@@ -1,4 +1,6 @@
-name: awg-ha-probe
+# Projektname pro Lauf überschreibbar (COMPOSE_PROJECT_NAME), damit parallele
+# CI-Jobs (z. B. auf self-hosted Runnern) sich keine Container-Namen teilen.
+name: ${COMPOSE_PROJECT_NAME:-awg-ha-probe}
 
 x-node: &node
   image: awg-ha-probe:base
@@ -13,20 +15,26 @@ x-node: &node
 services:
   health:
     image: awg-ha-probe:base
-    container_name: awg-ha-probe-health
+    container_name: ${COMPOSE_PROJECT_NAME:-awg-ha-probe}-health
     restart: "no"
     volumes:
       - ..:/repo:ro
     working_dir: /repo
     command: ["python3", "/repo/probe-docker/health_server.py"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/generate_204', timeout=3).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 2s
     networks:
       wan:
         ipv4_address: 10.88.0.9
 
   node-a:
     <<: *node
-    container_name: awg-ha-probe-a
-    hostname: awg-ha-probe-a
+    container_name: ${COMPOSE_PROJECT_NAME:-awg-ha-probe}-a
+    hostname: ${COMPOSE_PROJECT_NAME:-awg-ha-probe}-a
     environment:
       NODE_ROLE: a
       NODE_IP: 10.77.0.11
@@ -47,8 +55,8 @@ services:
 
   node-b:
     <<: *node
-    container_name: awg-ha-probe-b
-    hostname: awg-ha-probe-b
+    container_name: ${COMPOSE_PROJECT_NAME:-awg-ha-probe}-b
+    hostname: ${COMPOSE_PROJECT_NAME:-awg-ha-probe}-b
     environment:
       NODE_ROLE: b
       NODE_IP: 10.77.0.12

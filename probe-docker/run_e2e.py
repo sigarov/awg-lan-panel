@@ -28,11 +28,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 COMPOSE = ["docker", "compose", "-f", str(HERE / "compose.yaml")]
-CONTAINERS = {"a": "awg-ha-probe-a", "b": "awg-ha-probe-b"}
+PROJECT = os.environ.get("COMPOSE_PROJECT_NAME", "awg-ha-probe")
+CONTAINERS = {"a": f"{PROJECT}-a", "b": f"{PROJECT}-b", "health": f"{PROJECT}-health"}
 VIP = "10.77.0.100"
 TUNNEL_GATEWAY = "10.88.0.1"
 TUNNEL_IPS = {"a": "10.88.0.11", "b": "10.88.0.12"}
 AUTO_RETURN = os.environ.get("AUTO_RETURN", "0") == "1"
+# Engste Zeitfenster (VRRP-Wahl) sind auf langsamen CI-Runnern knapp; per Env
+# skalierbar (Standard 15 s wie bisher).
+VIP_TIMEOUT = float(os.environ.get("VIP_TIMEOUT", "15"))
 
 
 class ProbeFailure(RuntimeError):
@@ -124,7 +128,8 @@ def vip_owner() -> str | None:
 
 
 def expect_vip(role: str) -> None:
-    wait_for(f"VIP {VIP} liegt nur auf Node {role.upper()}", lambda: vip_owner() == role, timeout=15)
+    wait_for(f"VIP {VIP} liegt nur auf Node {role.upper()}",
+             lambda: vip_owner() == role, timeout=VIP_TIMEOUT)
     print(f"    VIP-Besitzer: {role.upper()}")
 
 
@@ -152,10 +157,16 @@ def main() -> int:
         print("Baue Test-Image awg-ha-probe:base ...")
         docker(["build", "-t", "awg-ha-probe:base", "-f", str(HERE / "Dockerfile"), str(HERE)], timeout=600)
 
-    print("Starte frische Test-Container ...")
-    docker([*COMPOSE[1:], "down", "--remove-orphans"], check=False)
-    docker([*COMPOSE[1:], "up", "-d"])
     try:
+        print("Starte frische Test-Container ...")
+        docker([*COMPOSE[1:], "down", "--remove-orphans"], check=False)
+        docker([*COMPOSE[1:], "up", "-d"])
+        wait_for(
+            "health-Container antwortet auf dem Probe-Ziel",
+            lambda: docker(["inspect", "--format", "{{.State.Health.Status}}",
+                            CONTAINERS["health"]], check=False).stdout.strip() == "healthy",
+            timeout=60,
+        )
         wait_for(
             "beide Agenten antworten auf der Kommando-API",
             lambda: status("a") and status("b"), timeout=30,
@@ -189,7 +200,8 @@ def main() -> int:
                      and status("a")["health"]["state"] == "healthy"
                      and master_held(status("b")), timeout=40)
             time.sleep(2)
-            assert status("a")["display_role"] == "BACKUP", "A darf ohne auto_return nicht zurückkehren"
+            if status("a")["display_role"] != "BACKUP":
+                raise ProbeFailure("A darf ohne auto_return nicht zurückkehren")
             expect_vip("b")
         print_pair("    ")
 
