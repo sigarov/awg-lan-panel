@@ -1,5 +1,5 @@
 [![CI](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml)
-# AWG LAN Panel 2.2.0 (Deutsch)
+# AWG LAN Panel 2.2.1 (Deutsch)
 
 [English documentation](README.md) · [Quellcode](https://github.com/sigarov/awg-lan-panel) · [Änderungen](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
 
@@ -20,25 +20,35 @@ awg-router → Internet
 
 Die LAN-Geräte selbst brauchen **keine WireGuard-App und keinen Schlüssel**.
 
+> **Linux-Host erforderlich – physisch oder als VM.** Das Panel läuft auf einem
+> physischen Linux-Rechner genauso wie in einer Linux-VM (z. B. Ubuntu 26.04
+> unter Proxmox, Unraid, KVM, ESXi oder Hyper-V). Es nutzt `network_mode: host`
+> und `NET_ADMIN`, um im Linux-Host die AmneziaWG-Schnittstelle, Routen,
+> Firewall-Zähler und NAT zu verwalten; in Docker Desktop auf Windows oder macOS
+> funktioniert es deshalb nicht. In einer VM die Netzwerkkarte als **Bridge**
+> anbinden (nicht NAT oder macvtap), damit LAN-Geräte die VM als Gateway nutzen
+> können, und das Kernelmodul `amneziawg` für den Gast-Kernel einrichten (z. B.
+> per DKMS).
+
 ## Docker Hub
 
 Das veröffentlichte Image liegt unter
 **[sigarov/awg-lan-panel](https://hub.docker.com/r/sigarov/awg-lan-panel)**:
 
 ```bash
-docker pull sigarov/awg-lan-panel:2.2.0
+docker pull sigarov/awg-lan-panel:2.2.1
 # oder der aktuelle Stand:
 docker pull sigarov/awg-lan-panel:latest
 ```
 
-Die feste Tag-Version `2.2.0` entspricht dem Inhalt von `latest` zum
-Veröffentlichungszeitpunkt. Die früheren Tags `1.0.0`–`2.1.2` bleiben
+Die feste Tag-Version `2.2.1` entspricht dem Inhalt von `latest` zum
+Veröffentlichungszeitpunkt. Die früheren Tags `1.0.0`–`2.2.0` bleiben
 unverändert erreichbar. Die mitgelieferte `compose.yaml` verwendet das
 Docker-Hub-Image (kein lokaler Build nötig). Wer aus dem Quellcode bauen will:
-`docker build -t sigarov/awg-lan-panel:2.2.0 .`
+`docker build -t sigarov/awg-lan-panel:2.2.1 .`
 
-Aktueller Digest von `2.2.0` und `latest`:
-`sha256:812c88b73f30a6a5ab63c383c28b1f0deb08a4241523ccb5e3f3c6e21367a8c3`.
+Aktueller Digest von `2.2.1` und `latest`: siehe
+[Docker-Hub-Tags](https://hub.docker.com/r/sigarov/awg-lan-panel/tags).
 
 ## Funktionen
 
@@ -60,7 +70,9 @@ Aktueller Digest von `2.2.0` und `latest`:
 - **Verbrauchsanzeige:** Heute immer sichtbar; 7 Tage, 30 Tage und Gesamt über
   ein gemeinsames Dropdown in einer Spalte. Aktualisierung etwa jede Minute.
 - **Aktuelle Geschwindigkeit:** pro Gerät ganz rechts ↓ Download / ↑ Upload in
-  Mbit/s, Aktualisierung alle ca. 2 Sekunden per `/api/speed` ohne Seitenreload.
+  Mbit/s, Aktualisierung alle ca. 2 Sekunden, **solange die Geräteseite geöffnet
+  ist** (on demand per `/api/speed`, ohne Seitenreload). Ohne geöffnete Seite
+  werden keine Geschwindigkeitsproben ausgeführt.
 - **Aktionen unter der IP:** „Konfiguration“, „Reparieren“ und „Entfernen“
   liegen in einer Reihe unter der IP-Adresse.
 - **Sicheres Entfernen:** Der erste Klick zeigt nur eine Warnung mit
@@ -79,11 +91,14 @@ Aktueller Digest von `2.2.0` und `latest`:
 
 ## Voraussetzungen auf dem Host
 
-- Echter Linux-Host (getestet mit Ubuntu 26.04) mit Docker Engine und
-  Docker Compose v2; das Image ist für `linux/amd64` gebaut.
-- Ubuntu mit geladenem Kernelmodul `amneziawg` und funktionierender
-  `awg-router`-Gegenstelle. Das Image enthält `awg`, `awg-quick`, `iproute2`,
-  `iptables`, `conntrack`, Python 3 und die gepinnten Pakete.
+- Linux-Host – physisch oder als VM – (getestet mit Ubuntu 26.04; ein
+  physischer Host zusammen mit einer Ubuntu-26.04-VM ist für HA mit zwei Nodes
+  abgenommen) mit Docker Engine und Docker Compose v2; das Image ist für
+  `linux/amd64` gebaut. In einer VM die Netzwerkkarte als Bridge anbinden.
+- Ubuntu mit geladenem Kernelmodul `amneziawg` (in einer VM für den Gast-Kernel
+  einrichten, z. B. per DKMS) und funktionierender `awg-router`-Gegenstelle. Das
+  Image enthält `awg`, `awg-quick`, `iproute2`, `iptables`, `conntrack`, Python 3
+  und die gepinnten Pakete.
 - `net.ipv4.ip_forward=1` (auf dem Host gesetzt).
 - IPv6 im Router deaktiviert (dann keine IPv6-Sonderregeln nötig) oder separat
   behandelt; das Panel routet nur IPv4.
@@ -126,13 +141,14 @@ angelegt. Die verwalteten Routing- und NAT-Regeln werden idempotent ergänzt.
 ## Hochverfügbarkeit (HA, optional)
 
 Ab Version 2.2.0 gibt es einen optionalen HA-Betrieb für zwei Linux-Hosts im
-selben LAN: Keepalived verwaltet eine gemeinsame VRRP-VIP; die gesunde,
-aktivierte Master-Node besitzt sie. Der Host-Agent in [`ha/`](ha/) prüft den
+selben LAN; beide Nodes können physische Hosts oder VMs sein (physischer Host
+zusammen mit VM ist abgenommen). Keepalived verwaltet eine gemeinsame VRRP-VIP;
+die gesunde, aktivierte Master-Node besitzt sie. Der Host-Agent in [`ha/`](ha/) prüft den
 Tunnel per HTTPS-Probe und steuert Keepalived über gewichtete Track-Dateien.
 Konfiguration, Status und Aktionen (Aktivieren/Deaktivieren, Wartung, Wechsel,
 Reload, Sofort-Probe) liegen auf der Seite **HA** im Panel.
 
-Voraussetzungen je Node: Linux mit systemd, `keepalived`, `iproute2` und
+Voraussetzungen je Node: Linux (physisch oder VM) mit systemd, `keepalived`, `iproute2` und
 Python ≥ 3.10 (abgenommen mit Ubuntu 26.04.1 LTS und Keepalived 2.3.4; die
 Docker-Probe nutzt Keepalived 2.2.7), Root-Rechte (für `SO_BINDTODEVICE`,
 `SO_MARK`, `ip rule` und Keepalived) sowie dieselbe Tunnel-Tabelle wie das
@@ -179,13 +195,17 @@ beschrieben.
 
 Stand der Abnahme:
 
-- Echte Ubuntu-26.04-Hardware mit einer Node, echtem AmneziaWG-Tunnel und
+- Echter Ubuntu-26.04-Host mit einer Node, echtem AmneziaWG-Tunnel und
   Keepalived 2.3.4: HTTPS-Probe durch den Tunnel (HTTP 204), VIP,
   `auto_return` an/aus, Wartung, disable/enable, Wechsel, Reload, Sofort-Probe,
   Geräte-Revision sowie Agent- und Host-Neustart (2×) bestätigt.
-- Die vollständige **Zwei-Node-Failover-Matrix auf zwei realen Hosts ist noch
-  offen**; die Gegen-Node war bei der Abnahme nur ein Platzhalterprofil. Die
-  Zwei-Container-Probe in `probe-docker/` und die Unit-Tests bestehen.
+- **Zwei-Node-Failover live zwischen einem physischen Ubuntu-26.04-Host und
+  einer Ubuntu-26.04-VM** (gebrückte Netzwerkkarte) bestätigt: VIP-Übernahme
+  und Rückkehr bei Wartungswechsel, Agent-Stopp/-Start, Neustart von VM/Agent
+  sowie Preemption mit `auto_return=true`. Die Zwei-Container-Probe in
+  `probe-docker/` und die Unit-Tests bestehen ebenfalls.
+- Das Halteverhalten mit `auto_return=false` im realen Zwei-Node-Betrieb sowie
+  Paketverlust-/Timing-Tests im realen Zwei-Node-Betrieb bleiben offen.
 - Ein automatischer Abgleich von Geräteliste/Revision zwischen zwei Panels
   fehlt noch: Peer-Paket importieren und die Gerätelisten gleich halten.
 - HA ist nur für IPv4 vorgesehen, der Agent läuft als root und verwaltet die
@@ -206,7 +226,7 @@ Die mitgelieferte `.env.example` dokumentiert die wichtigsten Werte; eine
 | `PANEL_ALLOWED_NET` | leer | optional erlaubte CIDRs für hinzufügbare Geräte |
 | `CLIENT_DNS` | `1.1.1.1, 9.9.9.9` | DNS-Empfehlung auf der Client-Seite |
 | `SAMPLE_INTERVAL` | `30` | Sekunden zwischen Zählerproben |
-| `SPEED_INTERVAL` | `2` | Sekunden zwischen Geschwindigkeitsproben (Mbit/s) |
+| `SPEED_INTERVAL` | `2` | Sekunden zwischen Geschwindigkeitsproben (Mbit/s), nur bei geöffneter Geräteseite |
 | `PANEL_SECRET` | leer | optionaler Session-Schlüssel; leer = zufällig je Start |
 | `PANEL_COOKIE_SECURE` | `0` | `1` hinter HTTPS-Proxy |
 | `LOG_LEVEL` | `INFO` | Logstufe |

@@ -1,7 +1,7 @@
 [![CI](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml)
 # AWG LAN Panel
 
-**Version 2.2.0** · [Source code](https://github.com/sigarov/awg-lan-panel) · [Deutsch](README.de.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
+**Version 2.2.1** · [Source code](https://github.com/sigarov/awg-lan-panel) · [Deutsch](README.de.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
 
 A small, self-hosted web panel that routes **selected LAN devices** through an
 **AmneziaWG client tunnel** on a Linux host. You choose devices by IPv4 address
@@ -16,19 +16,23 @@ upload that client's `.conf` file in the web UI and the panel brings up the
 LAN device ──gateway──▶ Ubuntu host (panel + awglan client) ──▶ awg-router ──▶ Internet
 ```
 
-> **Real Linux host required.** The panel uses `network_mode: host` and
+> **Linux host required – physical or virtual.** The panel runs on a physical
+> Linux machine as well as in a Linux VM (for example Ubuntu 26.04 under
+> Proxmox, Unraid, KVM, ESXi or Hyper-V). It uses `network_mode: host` and
 > `NET_ADMIN` to create an AmneziaWG interface and manage routing, firewall
-> accounting and NAT on the host. It cannot do this inside Docker Desktop on
-> Windows or macOS. The host needs the `amneziawg` kernel module and a working
-> `awg-router` client configuration for this panel (e.g. a client named
-> “Ubuntu GW”).
+> accounting and NAT on that Linux host, so it cannot run inside Docker Desktop
+> on Windows or macOS. In a VM, attach the network adapter as a **bridge** (not
+> NAT or macvtap) so LAN devices can use the VM as their gateway, and install
+> the `amneziawg` kernel module for the guest kernel (for example via DKMS).
+> The host needs a working `awg-router` client configuration for this panel
+> (e.g. a client named “Ubuntu GW”).
 
 ## Docker image
 
 The published image is **[sigarov/awg-lan-panel](https://hub.docker.com/r/sigarov/awg-lan-panel)**:
 
 ```bash
-docker pull sigarov/awg-lan-panel:2.2.0   # pinned
+docker pull sigarov/awg-lan-panel:2.2.1   # pinned
 # or
 docker pull sigarov/awg-lan-panel:latest
 ```
@@ -36,9 +40,9 @@ docker pull sigarov/awg-lan-panel:latest
 - `linux/amd64`
 - Based on Ubuntu 26.04; includes `amneziawg-tools` 3.1 (`awg`, `awg-quick`),
   `iproute2`, `iptables`, `conntrack`, Python 3.14, Flask and Waitress
-- Current digest: `sha256:812c88b73f30a6a5ab63c383c28b1f0deb08a4241523ccb5e3f3c6e21367a8c3`
-- `2.2.0` is pinned; `latest` currently points to the same image
-- Older tags `1.0.0`–`2.1.2` remain available (`2.1.2` and earlier without HA)
+- Current digest: see the `2.2.1` tag on [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel/tags)
+- `2.2.1` is pinned; `latest` currently points to the same image
+- Older tags `1.0.0`–`2.2.0` remain available (`2.1.2` and earlier without HA)
 
 ## Features
 
@@ -56,7 +60,8 @@ docker pull sigarov/awg-lan-panel:latest
   separate download/upload values. SQLite daily buckets survive restarts; a
   persistent counter baseline prevents double counting after a restart.
 - **Live speed per device** — ↓ download / ↑ upload in Mbit/s, sampled every
-  ~2 seconds via `/api/speed` and updated without a page reload.
+  ~2 seconds while the device page is open (on demand via `/api/speed`, updated
+  without a page reload). No speed polling runs while nobody has the page open.
 - **LAN bypass** — the local subnet stays reachable directly; Internet traffic
   continues through the tunnel.
 - **Login and settings** — session login with hashed passwords and CSRF
@@ -78,9 +83,12 @@ docker pull sigarov/awg-lan-panel:latest
 
 ## Requirements
 
-1. A real Linux host (tested on Ubuntu 26.04) with Docker Engine and Compose v2.
-2. Loaded `amneziawg` kernel module and a client configuration created in
-   `awg-router` for this panel.
+1. A Linux host, physical or virtual (tested on Ubuntu 26.04; a physical host
+   paired with an Ubuntu 26.04 VM is validated for two-node HA), with Docker
+   Engine and Compose v2. For a VM, use a bridged network adapter.
+2. `amneziawg` kernel module loaded on the host. In a VM, install the module
+   for the guest kernel (for example via DKMS). Also a client configuration
+   created in `awg-router` for this panel.
 3. IPv4 forwarding enabled on the host:
    ```bash
    sudo sysctl -w net.ipv4.ip_forward=1
@@ -109,7 +117,7 @@ Alternatively, use this standalone `compose.yaml` with the published image:
 ```yaml
 services:
   awg-lan-panel:
-    image: sigarov/awg-lan-panel:2.2.0
+    image: sigarov/awg-lan-panel:2.2.1
     container_name: awg-lan-panel
     restart: unless-stopped
     init: true
@@ -158,19 +166,22 @@ shows the values to enter on the device.
 To build the image from source instead of pulling it:
 
 ```bash
-docker build -t sigarov/awg-lan-panel:2.2.0 .
+docker build -t sigarov/awg-lan-panel:2.2.1 .
 ```
 
 ## High availability (HA, optional)
 
-Version 2.2.0 adds an optional two-node HA mode: two Linux hosts in the same
-LAN share a Keepalived VRRP VIP; the healthy, enabled master owns the VIP.
+Since version 2.2.0, an optional two-node HA mode is available: two Linux hosts
+in the same LAN share a Keepalived VRRP VIP; the healthy, enabled master owns
+the VIP. Both nodes can be physical hosts or VMs (mixed physical + VM is
+validated).
 The host agent in [`ha/`](ha/) checks the tunnel with an HTTPS probe and
 drives Keepalived through weighted track files. Configuration, status and
 actions (enable/disable, maintenance, switch, reload, immediate probe) are on
 the **HA** page in the panel.
 
-Each node needs Linux with systemd, `keepalived`, `iproute2` and Python ≥ 3.10
+Each node needs Linux (physical or VM) with systemd, `keepalived`, `iproute2`
+and Python ≥ 3.10
 (validated on Ubuntu 26.04.1 LTS with Keepalived 2.3.4; Keepalived 2.2.7 in
 the container probe), root (for `SO_BINDTODEVICE`, `SO_MARK`, `ip rule` and
 Keepalived) and the same tunnel table as the panel (`AWG_TABLE`, default
@@ -217,13 +228,17 @@ container probe is described in
 
 Validation status:
 
-- Real Ubuntu 26.04 hardware with one node, a real AmneziaWG tunnel and
-  Keepalived 2.3.4 was validated: HTTPS probe through the tunnel (HTTP 204),
-  VIP, `auto_return` on/off, maintenance, disable/enable, switch, reload,
-  immediate probe, device revision, agent and host restart (2×).
-- The full **two-node failover matrix on two real hosts is still open**; the
-  second node in the acceptance run was only a placeholder profile. The
-  two-container Keepalived probe in `probe-docker/` and the unit tests pass.
+- A real Ubuntu 26.04 host with a real AmneziaWG tunnel and Keepalived 2.3.4
+  was validated: HTTPS probe through the tunnel (HTTP 204), VIP, `auto_return`
+  on/off, maintenance, disable/enable, switch, reload, immediate probe, device
+  revision, agent and host restart (2×).
+- **Two-node failover was validated live between a physical Ubuntu 26.04 host
+  and an Ubuntu 26.04 VM** (bridged NIC): VIP takeover and return on
+  maintenance switch, agent stop/start, VM/agent restart and preemption with
+  `auto_return=true`. The two-container Keepalived probe in `probe-docker/` and
+  the unit tests also pass.
+- The `auto_return=false` hold behavior in a real two-node pair, packet-loss
+  and timing tests in a real two-node pair remain open.
 - There is no automatic device-list/revision synchronisation between two
   panels yet; import the peer bundle and keep the device lists equal manually.
 - HA is IPv4-only, the agent runs as root and manages the complete Keepalived
@@ -242,7 +257,7 @@ The optional `.env` file can override the defaults used by `compose.yaml`.
 | `PANEL_ALLOWED_NET` | empty | Optional comma-separated CIDRs allowed to be added |
 | `CLIENT_DNS` | `1.1.1.1, 9.9.9.9` | DNS suggestion shown on client pages |
 | `SAMPLE_INTERVAL` | `30` | Seconds between counter samples |
-| `SPEED_INTERVAL` | `2` | Seconds between speed samples |
+| `SPEED_INTERVAL` | `2` | Seconds between speed samples while the device page is open |
 | `PANEL_SECRET` | empty | Optional session signing key; if empty, a random key is generated on every start |
 | `PANEL_COOKIE_SECURE` | `0` | Set `1` when served only via HTTPS |
 | `LOG_LEVEL` | `INFO` | Log verbosity |

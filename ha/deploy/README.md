@@ -1,14 +1,15 @@
 # Host-Agent – Betriebsnotizen
 
-**Stand (Version 2.2.0, fünfte Sitzung):** Der Agent ist mit Fakes und lokalen
+**Stand (Version 2.2.1):** Der Agent ist mit Fakes und lokalen
 Tests abgesichert, in einer **Docker-Probe** mit echtem Keepalived 2.2.7 in
 zwei Containern geprüft und jetzt zusätzlich auf einem **echten Ubuntu-26.04-Host
 mit echtem AmneziaWG-Tunnel** abgenommen (Keepalived 2.3.4, systemd-Unit, echter
 `awglan`-Tunnel, HTTPS-Probe, Policy-Regel, VIP, enable/disable/Wartung/switch/
-reload, Agent- und Host-Neustart; Panel-Image 2.2.0 inklusive
-Geräte-Revision). Die Gegen-Node war dabei nur ein konfiguriertes
-Platzhalterprofil – der echte **Zwei-Node-Failover** braucht eine zweite Node
-und bleibt offen. Details unter „Reale Abnahme“ und in
+  reload, Agent- und Host-Neustart; Panel-Image 2.2.x inklusive
+  Geräte-Revision). Der echte **Zwei-Node-Failover** wurde anschließend
+  zwischen einem physischen Ubuntu-26.04-Host und einer Ubuntu-26.04-VM live
+  bestätigt (Wartung, Agent-Stopp/-Start, VM-Neustart, Preemption). Details unter
+  „Reale Abnahme“ und in
 [`probe-docker/README.md`](../../probe-docker/README.md).
 
 ## Bausteine
@@ -19,7 +20,7 @@ und bleibt offen. Details unter „Reale Abnahme“ und in
 | `ha.agentstate` | persistenter Zustand (`state.json`), Rollen-Transitionen, letzte Probe-Runde |
 | `ha.keepalived` | Konfigurationsgenerator, Track-Dateien, Rollen-Ereignisse, Installer/Reload |
 | `ha.notify` | Keepalived-Notify-Helfer: hängt Rollen-Ereignis an `role-events.jsonl` |
-| `ha.probe_exec` | killbarer Probe-Unterprozess + `SubprocessProbeRunner` |
+| `ha.probe_exec` | killbarer dauerhafter Probe-Worker (`--loop`) + `SubprocessProbeRunner` |
 | `ha.routing` | idempotente Policy-Regel `fwmark <mark> lookup <table> priority <prio>` |
 | `ha.ipc`, `ha.ctl` | Unix-Socket-API und Kommandozeilen-Client |
 | `ha.status` | JSON-Statusmodell |
@@ -27,8 +28,10 @@ und bleibt offen. Details unter „Reale Abnahme“ und in
 
 ## Voraussetzungen auf dem Host
 
-- Linux mit `keepalived` (Track-Files mit Gewichten, `notify`-Zusatzargumente),
-  `iproute2` und systemd; Python ≥ 3.10. In der Realabnahme: Ubuntu 26.04.1 LTS,
+- Linux (physischer Host oder VM; in einer VM gebrückte Netzwerkkarte und
+  Kernelmodul `amneziawg` für den Gast-Kernel, z. B. per DKMS) mit `keepalived`
+  (Track-Files mit Gewichten, `notify`-Zusatzargumente), `iproute2` und systemd;
+  Python ≥ 3.10. In der Realabnahme: Ubuntu 26.04.1 LTS,
   Keepalived 2.3.4, iproute2 6.19.0, Python 3.14.4; die Docker-Probe nutzt
   Debian 12 mit Keepalived 2.2.7 und Python 3.11.
 - Root-Rechte für `SO_BINDTODEVICE`, `SO_MARK`, die `ip rule` und Keepalived.
@@ -80,8 +83,8 @@ und bleibt offen. Details unter „Reale Abnahme“ und in
 
 - Das Panel-Image enthält die HA-Anbindung: `Dockerfile` kopiert `ha/` mit
   (`COPY ha/ ./ha/`). Seit **2.2.0** ist sie im veröffentlichten Image
-  `sigarov/awg-lan-panel:2.2.0` (und `latest`) enthalten; das ältere Image
-  `2.1.2` hat sie noch nicht.
+  enthalten; aktuell ist `sigarov/awg-lan-panel:2.2.1` (und `latest`); das
+  ältere Image `2.1.2` hat sie noch nicht.
 - `compose.yaml` bindet zusätzlich ein:
   - `/run/awg-ha-panel:/run/awg-ha-panel` – **nur** das Socket-Verzeichnis der
     Unit (0700). Ein Mount unter dem tmpfs `/run` ist zulässig; Docker legt den
@@ -211,14 +214,12 @@ Bei der Abnahme gefunden und behoben:
   Zweiter Reboot damit: keine solchen Warnungen, Start mit Priorität 90
   (Health `UNKNOWN`), danach MASTER und 254 wie erwartet.
 
-Weiterhin offen (braucht echte Zielhardware bzw. eine zweite Node):
+Weiterhin offen:
 
-- **Echte Zwei-Node-Matrix:** Failover mit zwei echten Hosts, manueller
-  Wechsel, bei dem die Gegen-Node tatsächlich übernimmt, Health-Ausfall des
-  Masters mit Preemption/Haltebonus über die echte Leitung, `auto_return`
-  an/aus im Zusammenspiel beider Nodes, Host-Neustart der Gegen-Node.
+- `auto_return=false` im Zusammenspiel beider Nodes (der Haltebonus wurde
+  bisher nur im Ein-Node-/Container-Aufbau live gesehen).
 - Paketverlust-/Timing-Tests; Beobachtung des Zeitfensters zwischen
   Keepalived-Become-Master und dem Schreiben von `hold.track=1`
   (Notify → Agent-Tick ≤ 0,2 s) unter Last.
-- IPv6 ist nicht vorgesehen. Docker-Desktop-Timing ist kein Ersatz für echte
-  Hardware.
+- IPv6 ist nicht vorgesehen. Docker-Desktop-Timing ist kein Ersatz für einen
+  Linux-Host oder eine Linux-VM.

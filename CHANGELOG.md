@@ -1,4 +1,36 @@
-# Änderungen – AWG LAN Panel 2.2.0
+# Änderungen – AWG LAN Panel 2.2.1
+
+## 2.2.1 – Weniger CPU-Last, VM-Betrieb dokumentiert
+
+- **HA-Probe als dauerhafter Worker:** `ha/probe_exec --loop` bleibt als ein
+  killbarer Python-Prozess am Leben, statt für jede Healthcheck-Probe einen
+  neuen Prozess zu starten. Der SSL-Kontext wird einmal je Prozess geladen;
+  nach Timeout oder Protokollfehler startet der Agent den Worker neu, beim
+  Beenden wird er sauber geschlossen. Auf dem physischen Testhost sank die
+  CPU-Last des HA-Agenten von ca. 33 % auf ca. 3 % eines Kerns.
+- **Speed-Poll nur bei geöffneter Geräteseite:** Der dauerhafte
+  `speed_loop`-Thread entfällt; `/api/speed` stößt die gedrosselte Messung
+  (weiterhin höchstens einmal pro `SPEED_INTERVAL`) nur bei Bedarf an, und
+  `/speed.js` verwendet `SPEED_INTERVAL` als Aktualisierungsintervall. Im
+  Leerlauf ohne offene Seite läuft kein `iptables-save` für die
+  Geschwindigkeitsanzeige mehr (Panel-Container auf dem Testhost ca. 3 % → ca.
+  1,3 % eines Kerns; der Rest ist der 30-s-Sampler für Verkehrsmengen und
+  Regelprüfung).
+- **VM-Betrieb dokumentiert:** Das Panel läuft auf einem physischen Linux-Host
+  genauso wie in einer Linux-VM (z. B. Ubuntu 26.04 unter Proxmox, Unraid, KVM,
+  ESXi oder Hyper-V) mit gebrückter Netzwerkkarte und passendem
+  `amneziawg`-Kernelmodul für den Gast-Kernel (z. B. per DKMS). Kein Betrieb
+  in Docker Desktop auf Windows/macOS. Die READMEs (EN/DE) und
+  `ha/deploy/README.md` wurden entsprechend ergänzt.
+- **HA-Abnahme aktualisiert:** Zwei-Node-Failover zwischen physischem
+  Ubuntu-26.04-Host und Ubuntu-26.04-VM live bestätigt (Wartungswechsel,
+  Agent-Stopp/-Start, Neustart, Preemption mit `auto_return=true`);
+  `auto_return=false` im realen Zwei-Node-Betrieb und
+  Paketverlust-/Timing-Tests bleiben offen.
+- **Tests:** Auf Windows `364 passed, 2 skipped` (AF_UNIX-Tests); CI unter
+  Linux mit Python 3.12 und 3.14.
+- **Docker-Image:** `sigarov/awg-lan-panel:2.2.1` und `latest` enthalten diesen
+  Stand; `compose.yaml` verwendet 2.2.1.
 
 ## 2.2.0 – Hochverfügbarkeit (HA)
 
