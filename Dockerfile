@@ -1,5 +1,17 @@
 # syntax=docker/dockerfile:1
 
+# ---- amneziawg-go aus offiziellem Quellcode ----
+# Für amneziawg-go gibt es kein offizielles Binary-Release; es wird aus dem
+# Tag des amnezia-vpn/amneziawg-go-Repos gebaut. Tag, SHA256 des Quell-
+# Tarballs und der Go-Builder sind gepinnt. AmneziaWG 3.1 passt zum
+# Protokollstand des awg-routers (bis 3.1).
+FROM golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437 AS awg-go-build
+RUN curl -fsSL -o /tmp/awg-go.tar.gz \
+        https://github.com/amnezia-vpn/amneziawg-go/archive/refs/tags/v3.1.20261221.tar.gz \
+    && echo "f1cb0948926af76ba7883899d36dc43bb263e5ee37660b25e6270b2fc1a2bfed  /tmp/awg-go.tar.gz" | sha256sum -c - \
+    && mkdir -p /src && tar -xzf /tmp/awg-go.tar.gz -C /src --strip-components=1 \
+    && cd /src && go build -v -o amneziawg-go .
+
 # Ubuntu 26.04 passt zum Zielhost und liefert die AmneziaWG-Tools aus dem PPA.
 # Basis-Image und PPA-Paket sind gepinnt (Digest = Multi-Arch-Index vom
 # 2026-12-28; Version aus ppa:amnezia/ppa, Suite resolute). Beim Aktualisieren
@@ -34,6 +46,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py ./
 # Gemeinsame HA-Modelle und der IPC-Client für die Panel-Anbindung.
 COPY ha/ ./ha/
+
+# Userspace-Fallback für Hosts ohne amneziawg-Kernelmodul (z. B. Unraid).
+COPY --from=awg-go-build /src/amneziawg-go /usr/local/bin/amneziawg-go
 
 EXPOSE 8080
 

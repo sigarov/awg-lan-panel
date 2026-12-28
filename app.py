@@ -263,12 +263,21 @@ def traffic_for(ip: str) -> dict[str, dict[str, int]]:
 # Host commands / network
 # --------------------------------------------------------------------------
 
-def sh(*args: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+def sh(*args: str, timeout: float = 15.0, capture: bool = True) -> subprocess.CompletedProcess[str]:
     if not shutil.which(args[0]):
         return subprocess.CompletedProcess(args, 127, "", f"{args[0]} not found")
+    kwargs: dict = dict(text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    if capture:
+        kwargs["capture_output"] = True
+    else:
+        # Keine Pipes anlegen: Ein Userspace-Binary (amneziawg-go) kann die
+        # stdout/stderr-Pipes erben (z. B. bei gesetztem LOG_LEVEL) und hält
+        # sie als Hintergrundprozess offen. run() wartet dann trotz beendetem
+        # Hauptprozess auf EOF und läuft ins Timeout (Start-Hang).
+        kwargs["stdout"] = subprocess.DEVNULL
+        kwargs["stderr"] = subprocess.DEVNULL
     try:
-        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout)
+        return subprocess.run(args, **kwargs)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args, 124, "", f"Zeitüberschreitung nach {timeout:g}s.")
 
@@ -757,10 +766,21 @@ def tunnel_down() -> None:
 def tunnel_up() -> None:
     for tool in ("awg", "awg-quick", "ip", "iptables"):
         _require_tool(tool)
+    # Userspace-Fallback (z. B. Host ohne amneziawg-Kernelmodul): das
+    # konfigurierte amneziawg-go muss vorhanden sein, sonst scheitert
+    # awg-quick erst mitten im Aufbau.
+    userspace = os.environ.get("WG_QUICK_USERSPACE_IMPLEMENTATION", "").strip()
+    if userspace:
+        _require_tool(userspace)
     if not TUNNEL_CONF.exists():
         raise PanelError("Keine Tunnel-Konfiguration gespeichert. Bitte .conf vom awg-router einfügen.")
     tunnel_down()
-    _check("awg-quick", "up", str(TUNNEL_CONF))
+    # Bewusst ohne capture_output (siehe sh()): sonst hängt der Aufruf bei
+    # gesetztem LOG_LEVEL bis zum Timeout, weil das Userspace-Binary die
+    # geerbten Pipes als Hintergrundprozess offen hält.
+    proc = sh("awg-quick", "up", str(TUNNEL_CONF), capture=False)
+    if proc.returncode != 0:
+        raise PanelError(f"Befehl fehlgeschlagen: awg-quick up {TUNNEL_CONF} (Code {proc.returncode})")
 
 
 def save_tunnel_config(text: str) -> None:

@@ -358,6 +358,70 @@ def test_sh_real_timeout_terminates_hung_command(panel):
     assert time.monotonic() - started < 10.0
 
 
+def test_sh_capture_false_redirects_to_devnull(panel, monkeypatch):
+    seen = {}
+
+    def fake_run(args, **kwargs):
+        seen.update(args=args, **kwargs)
+        return panel.subprocess.CompletedProcess(args, 0, None, None)
+
+    monkeypatch.setattr(panel.shutil, "which", lambda n: "/usr/bin/ip")
+    monkeypatch.setattr(panel.subprocess, "run", fake_run)
+    result = panel.sh("ip", "route", capture=False)
+    assert result.returncode == 0
+    assert "capture_output" not in seen
+    assert seen["stdout"] is panel.subprocess.DEVNULL
+    assert seen["stderr"] is panel.subprocess.DEVNULL
+
+
+def test_sh_no_capture_does_not_wait_for_inherited_output(panel):
+    # Ein Enkelprozess, der die Ausgabe offen hält, darf den Aufruf nicht
+    # bis zum Timeout blockieren, wenn nicht gecaptured wird (das war der
+    # awg-quick-Start-Hang mit Userspace-Binary).
+    code = ("import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'])")
+    started = time.monotonic()
+    result = panel.sh(sys.executable, "-c", code, capture=False, timeout=5.0)
+    assert result.returncode == 0
+    assert time.monotonic() - started < 2.0
+
+
+def test_tunnel_up_runs_awg_quick_without_capture(panel, monkeypatch, tmp_path):
+    calls = []
+
+    def fake_sh(*args, **kwargs):
+        calls.append((args, kwargs))
+        if args[:2] == ("ip", "route"):
+            return panel.subprocess.CompletedProcess(args, 0, "", "")
+        if args[:2] == ("awg-quick", "up"):
+            return panel.subprocess.CompletedProcess(args, 0, "", "")
+        raise AssertionError(args)
+
+    conf = tmp_path / "awglan.conf"
+    conf.write_text("", encoding="utf-8")
+    monkeypatch.setattr(panel, "TUNNEL_CONF", conf)
+    monkeypatch.setattr(panel.shutil, "which", lambda n: "/usr/bin/" + n)
+    monkeypatch.setattr(panel, "_interface_exists", lambda: False)
+    monkeypatch.setattr(panel, "sh", fake_sh)
+    panel.tunnel_up()
+    ups = [c for c in calls if c[0][:2] == ("awg-quick", "up")]
+    assert len(ups) == 1
+    assert ups[0][1].get("capture") is False
+    assert str(conf) in " ".join(ups[0][0])
+
+
+def test_tunnel_up_requires_userspace_binary_when_configured(panel, monkeypatch, tmp_path):
+    conf = tmp_path / "awglan.conf"
+    conf.write_text("", encoding="utf-8")
+    monkeypatch.setattr(panel, "TUNNEL_CONF", conf)
+    monkeypatch.setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", "/opt/awg-bin/amneziawg-go")
+    monkeypatch.setattr(panel.shutil, "which",
+                        lambda n: "/usr/bin/" + n if not n.startswith("/") else None)
+    with pytest.raises(panel.PanelError) as exc:
+        panel.tunnel_up()
+    assert "amneziawg-go" in str(exc.value)
+
+
 # ------------------------------------------------------------------ traffic
 
 def test_traffic_totals_use_calendar_days(panel, monkeypatch):
