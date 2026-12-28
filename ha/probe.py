@@ -60,6 +60,13 @@ class ProbeFailure(RuntimeError):
     """Ein Netzwerk- oder Antwortfehler, der als krank gewertet wird."""
 
 
+# Schlüsselmenge eines ProbeResult im JSON-Format (Panel ↔ Agent ↔ Zustand).
+PROBE_RESULT_KEYS = (
+    "ok", "checked_at", "latency_ms", "http_status", "resolved_ip",
+    "bytes_read", "error",
+)
+
+
 @dataclass(frozen=True)
 class ProbeResult:
     ok: bool
@@ -85,11 +92,7 @@ class ProbeResult:
     def from_dict(cls, raw: Any) -> "ProbeResult":
         if not isinstance(raw, dict):
             raise ValueError("ProbeResult muss ein JSON-Objekt sein.")
-        allowed = {
-            "ok", "checked_at", "latency_ms", "http_status", "resolved_ip",
-            "bytes_read", "error",
-        }
-        if set(raw) != allowed:
+        if set(raw) != set(PROBE_RESULT_KEYS):
             raise ValueError("ProbeResult hat fehlende oder unbekannte Felder.")
         if not isinstance(raw["ok"], bool):
             raise ValueError("ProbeResult.ok muss boolesch sein.")

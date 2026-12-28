@@ -59,7 +59,7 @@ HA_CONFIG_DIR = Path(os.environ.get("AWG_HA_CONFIG_DIR", str(DATA_DIR / "ha")))
 HA_SOCKET = Path(os.environ.get("AWG_HA_SOCKET", "/run/awg-ha-panel/agent.sock"))
 HA_IPC_TIMEOUT = float(os.environ.get("AWG_HA_TIMEOUT", "5"))
 ACCT_CHAIN = "AWG_LAN_ACCT"
-WEAK_PASSWORDS = {"changeme", "change-me", "change_me", "password"}
+WEAK_PASSWORDS = {"admin", "changeme", "change-me", "change_me", "password"}
 IFNAME_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,15}$")
 KNOWN_NEIGH_STATES = {"INCOMPLETE", "REACHABLE", "STALE", "DELAY", "PROBE", "PERMANENT", "NOARP", "FAILED"}
 DROP_IFACE_KEYS = {"preup", "postup", "predown", "postdown", "saveconfig", "dns", "table"}
@@ -98,6 +98,7 @@ def _port_from_env(raw: str | None) -> int:
 
 
 PORT = _port_from_env(os.environ.get("PANEL_PORT"))
+BIND = os.environ.get("PANEL_BIND_ADDR", "").strip() or "0.0.0.0"
 
 
 class PanelError(RuntimeError):
@@ -695,7 +696,8 @@ def validate_conf(text: str) -> str:
         if pd.get("presharedkey") and not _key_ok(pd["presharedkey"]):
             raise ValueError(f"Peer {idx}: PresharedKey ist ungültig.")
         endpoint = pd.get("endpoint", "")
-        if not re.fullmatch(r"(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9_.:-]+):\d{1,5}", endpoint):
+        match = re.fullmatch(r"(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9_.:-]+):(\d{1,5})", endpoint)
+        if not match or not 1 <= int(match.group(2)) <= 65535:
             raise ValueError(f"Peer {idx}: Endpoint fehlt oder ist ungültig.")
         if not pd.get("allowedips"):
             raise ValueError(f"Peer {idx}: AllowedIPs fehlt.")
@@ -1408,16 +1410,32 @@ def rules_healthy(ips: list[str]) -> bool:
         return False
     if not any(line.split()[0] == lan and f"dev {LAN_DEV}" in line for line in routes if line.split()):
         return False
-    if sh("iptables", "-w", "5", "-C", "FORWARD", "-j", ACCT_CHAIN).returncode != 0:
+    # Ein einziger iptables-save-Aufruf statt 1+2N iptables -C (je bis 15 s):
+    # Bei vielen Geräten blockierte der Sampler sonst minutenlang STATE_LOCK
+    # und damit /add, /del, Einstellungen und HA-Speichern.
+    saved = sh("iptables-save", "-c", "-t", "filter")
+    if saved.returncode != 0:
         return False
-    for ip in ips:
-        if sh("iptables", "-w", "5", "-C", ACCT_CHAIN, "-s", ip, "-o", DEV,
-              "-m", "comment", "--comment", f"awg-panel:up:{ip}", "-j", "RETURN").returncode != 0:
-            return False
-        if sh("iptables", "-w", "5", "-C", ACCT_CHAIN, "-d", ip, "-i", DEV,
-              "-m", "comment", "--comment", f"awg-panel:down:{ip}", "-j", "RETURN").returncode != 0:
-            return False
-    return True
+    forward_ok = False
+    needed = {f"awg-panel:up:{ip}" for ip in ips} | {f"awg-panel:down:{ip}" for ip in ips}
+    found: set[str] = set()
+    for line in saved.stdout.splitlines():
+        tokens = line.split()
+        try:
+            at = tokens.index("-A")
+        except ValueError:
+            continue
+        if at + 2 < len(tokens) and tokens[at + 1] == "FORWARD":
+            try:
+                jump = tokens.index("-j", at + 2)
+            except ValueError:
+                jump = -1
+            if jump >= 0 and jump + 1 < len(tokens) and tokens[jump + 1] == ACCT_CHAIN:
+                forward_ok = True
+        for tag in needed - found:
+            if f'--comment "{tag}"' in line:
+                found.add(tag)
+    return forward_ok and found == needed
 
 
 @app.get("/client/<ip>")
@@ -1508,6 +1526,9 @@ def account():
                 return redirect(url_for("settings"))
             if len(new) < 8:
                 flash("Das neue Passwort muss mindestens 8 Zeichen haben.", "error")
+                return redirect(url_for("settings"))
+            if new.lower() in WEAK_PASSWORDS:
+                flash("Das neue Passwort ist zu schwach (üblicher Standardwert).", "error")
                 return redirect(url_for("settings"))
             conn.execute("UPDATE users SET username=?, password_hash=? WHERE username=?",
                          (username, generate_password_hash(new, method="pbkdf2:sha256"), row["username"]))
@@ -2377,8 +2398,8 @@ def main() -> int:
         log.error("Start abgebrochen: %s", exc)
         return 1
     threading.Thread(target=sampler_loop, daemon=True, name="traffic-sampler").start()
-    log.info("AWG LAN Panel hört auf http://0.0.0.0:%d (Tunnel %s, LAN %s)", PORT, DEV, LAN_DEV)
-    serve(app, host="0.0.0.0", port=PORT, threads=THREADS, ident="awg-lan-panel")
+    log.info("AWG LAN Panel hört auf http://%s:%d (Tunnel %s, LAN %s)", BIND, PORT, DEV, LAN_DEV)
+    serve(app, host=BIND, port=PORT, threads=THREADS, ident="awg-lan-panel")
     return 0
 
 

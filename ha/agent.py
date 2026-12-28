@@ -144,6 +144,23 @@ def load_config_files(config_dir: Path | str) -> tuple[NodeConfig, ClusterConfig
     return node, cluster
 
 
+def _config_files_stat(config_dir: Path | str) -> tuple[tuple[int, int], ...]:
+    """(mtime_ns, Größe) von node.json/cluster.json – billiger Änderungs-Guard."""
+    directory = Path(config_dir)
+    result: list[tuple[int, int]] = []
+    for name in ("node.json", "cluster.json"):
+        try:
+            info = (directory / name).stat()
+        except OSError:
+            result.append((-1, -1))
+            continue
+        mtime_ns = getattr(info, "st_mtime_ns", None)
+        if mtime_ns is None:
+            mtime_ns = int(info.st_mtime) * 1_000_000_000
+        result.append((int(mtime_ns), int(info.st_size)))
+    return tuple(result)
+
+
 def _apply_identity(
     state: AgentState, node: NodeConfig, cluster: ClusterConfig
 ) -> tuple[AgentState, bool]:
@@ -230,6 +247,7 @@ class Agent:
             "probe": None,
         }
         self._retry_at = {"keepalived": 0.0, "routing": 0.0}
+        self._config_stat: tuple[tuple[int, int], ...] | None = None
         # Beim ersten erfolgreichen Anwenden laden/starten wir Keepalived auch
         # dann, wenn die Konfiguration (z. B. nach einem Host-Neustart) schon
         # dem gespeicherten Digest entspricht.
@@ -348,18 +366,24 @@ class Agent:
                 dirty = True
                 log.info("Manueller Wechsel abgelaufen; Betrieb wieder RUNNING.")
 
-            try:
-                node, cluster = load_config_files(self.paths.config_dir)
-            except ConfigError as exc:
-                message = _short(str(exc))
-                if self.last_errors["config"] != message:
-                    self.last_errors["config"] = message
-                    log.warning("Konfigurationsdateien: %s", message)
-            else:
-                if self.last_errors["config"] is not None:
-                    self.last_errors["config"] = None
-                if node != self.node or cluster != self.cluster:
-                    dirty = self._switch_config(node, cluster, now) or dirty
+            # Nur bei geänderten Dateien parsen (mtime_ns + Größe); unverändert
+            # heißt auch: ein früherer Fehler bleibt, bis die Dateien sich
+            # ändern. Der Tick läuft sonst 5×/s über beide JSONs.
+            stat_now = _config_files_stat(self.paths.config_dir)
+            if stat_now != self._config_stat:
+                self._config_stat = stat_now
+                try:
+                    node, cluster = load_config_files(self.paths.config_dir)
+                except ConfigError as exc:
+                    message = _short(str(exc))
+                    if self.last_errors["config"] != message:
+                        self.last_errors["config"] = message
+                        log.warning("Konfigurationsdateien: %s", message)
+                else:
+                    if self.last_errors["config"] is not None:
+                        self.last_errors["config"] = None
+                    if node != self.node or cluster != self.cluster:
+                        dirty = self._switch_config(node, cluster, now) or dirty
 
             retry_keepalived = (
                 self.last_errors["keepalived"] is not None

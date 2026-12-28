@@ -977,6 +977,62 @@ def test_reload_command_applies_changed_files_to_real_agent(admin_client, panel,
 
 # ------------------------------------------------------------------ Packaging
 
+def test_ha_panel_default_form_values_prefill():
+    values = ha_panel.default_form_values(
+        lan_interface="enp1s0",
+        tunnel_interface="awglan",
+        tunnel_file="/etc/x.conf",
+        lan_cidr="192.168.10.0/24",
+        probe_url="https://example.test/health",
+    )
+    assert values["local_lan_interface"] == "enp1s0"
+    assert values["local_base_priority"] == "150"
+    assert values["peer_base_priority"] == "100"
+    assert values["peer_tunnel_file"] == "/etc/x.conf"
+    assert values["vrid"] == "51"
+    assert values["probe_targets"] == "https://example.test/health"
+    assert values["auto_return"] == "1"
+    assert values["expected_revision"] == "0"
+
+
+def test_ha_panel_form_values_from_files_derive_peer():
+    node = ha_panel.NodeConfig.from_dict({
+        "node_id": LOCAL_ID,
+        "physical_ip": "192.168.10.11",
+        "lan_interface": "enp1s0",
+        "tunnel_interface": "awglan",
+        "tunnel_file": "/etc/awg-lan-panel/awglan.conf",
+        "base_priority": 150,
+        "lan_cidr": "192.168.10.0/24",
+        "peer_ip": "192.168.10.12",
+        "peer_node_id": PEER_ID,
+    })
+    cluster = ha_panel.ClusterConfig.from_dict({
+        "cluster_id": CLUSTER_ID,
+        "revision": 3,
+        "vip": "192.168.10.200",
+        "vrid": 51,
+        "devices": [DEVICE],
+        "probe_targets": [{"url": PROBE_URL, "expect_contains": "ok"}],
+        "probe_interval": 1.0,
+        "probe_timeout": 1.5,
+        "probe_fall": 2,
+        "probe_rise": 2,
+        "advert_int": 1.0,
+        "switch_hold_seconds": 15.0,
+        "auto_return": False,
+    })
+    values = ha_panel.form_values_from_files(node, cluster)
+    assert values["local_physical_ip"] == "192.168.10.11"
+    assert values["peer_node_id"] == PEER_ID
+    assert values["peer_physical_ip"] == "192.168.10.12"
+    # Fehlende Gegen-Node-Felder werden mit lokalen Werten vorbelegt.
+    assert values["peer_tunnel_file"] == node.tunnel_file
+    assert values["peer_base_priority"] == "100"  # Gegenrichtung der lokalen 150
+    assert values["auto_return"] == ""
+    assert values["expected_revision"] == "3"
+
+
 def test_docker_packaging_contains_ha_and_wires_socket_and_config(tmp_path):
     root = Path(__file__).resolve().parents[1]
     dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")

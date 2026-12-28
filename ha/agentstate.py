@@ -26,7 +26,7 @@ from .common import epoch as _epoch
 from .common import optional_epoch as _optional_epoch
 from .common import strict_object as _strict_object
 from .fileutil import atomic_write_bytes
-from .probe import ProbeResult
+from .probe import PROBE_RESULT_KEYS, ProbeResult
 from .state import AdministrativeState, HealthTracker, VrrpRole
 
 AGENT_STATE_SCHEMA = 1
@@ -116,10 +116,7 @@ class ProbeCheck:
     def from_dict(cls, raw: Any) -> "ProbeCheck":
         if not isinstance(raw, dict):
             raise ValueError("ProbeCheck muss ein JSON-Objekt sein.")
-        expected = {
-            "url", "ok", "checked_at", "latency_ms", "http_status", "resolved_ip",
-            "bytes_read", "error",
-        }
+        expected = {"url", *PROBE_RESULT_KEYS}
         if set(raw) != expected:
             raise ValueError("ProbeCheck hat fehlende oder unbekannte Felder.")
         result = ProbeResult.from_dict({key: raw[key] for key in expected if key != "url"})

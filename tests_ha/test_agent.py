@@ -411,6 +411,28 @@ def test_config_change_is_picked_up_and_invalid_config_keeps_old(
     assert agent.tick(now=1_006.0) is False
 
 
+def test_tick_skips_unchanged_config_files(tmp_path, make_node_obj, make_cluster_obj, monkeypatch):
+    host = make_host(tmp_path, node=make_node_obj, cluster=make_cluster_obj)
+    agent = host.agent
+    agent.prepare(now=1_000.0)
+    calls: list[int] = []
+    real = load_config_files
+
+    def counting(config_dir):
+        calls.append(1)
+        return real(config_dir)
+
+    monkeypatch.setattr("ha.agent.load_config_files", counting)
+    assert agent.tick(now=1_001.0) is False
+    assert agent.tick(now=1_002.0) is False
+    # Unveränderte Dateien werden nicht erneut geparst (mtime_ns + Größe).
+    assert len(calls) == 1
+    # Eine geänderte Datei wird beim nächsten Tick wieder gelesen.
+    (host.paths.config_dir / "cluster.json").touch()
+    assert agent.tick(now=1_003.0) is False
+    assert len(calls) == 2
+
+
 def test_keepalived_failure_is_reported_and_retried(tmp_path, make_node_obj, make_cluster_obj):
     runner = FakeRunner()
     runner.fail_keepalived_test = True

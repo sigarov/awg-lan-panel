@@ -106,6 +106,27 @@ def test_conf_rejects_duplicate_keys_in_a_section(panel):
     assert out.count("[Peer]") == 2
 
 
+@pytest.mark.parametrize("endpoint", [
+    "192.168.10.97:1",
+    "192.168.10.97:4310",
+    "host.example:65535",
+    "[2001:db8::1]:51820",
+])
+def test_conf_accepts_valid_endpoint_ports(panel, endpoint):
+    panel.validate_conf(sample_conf().replace("Endpoint = 192.168.10.97:4310", f"Endpoint = {endpoint}"))
+
+
+@pytest.mark.parametrize("endpoint", [
+    "192.168.10.97:0",
+    "host.example:65536",
+    "host.example:99999",
+    "192.168.10.97",
+])
+def test_conf_rejects_invalid_endpoint_ports(panel, endpoint):
+    with pytest.raises(ValueError, match="Endpoint"):
+        panel.validate_conf(sample_conf().replace("Endpoint = 192.168.10.97:4310", f"Endpoint = {endpoint}"))
+
+
 # ---------------------------------------------------------------- login/UI
 
 def test_fresh_database_creates_admin_admin(panel):
@@ -224,6 +245,7 @@ def test_main_passes_configurable_threads_to_waitress(panel, monkeypatch):
     assert panel.THREADS >= 8
     assert captured["threads"] == panel.THREADS
     assert captured["port"] == panel.PORT
+    assert captured["host"] == panel.BIND
     assert started and started[0]["daemon"] is True
 
 
@@ -262,6 +284,19 @@ def test_password_change_is_optional_not_forced(admin_client, panel):
     admin_client.post("/logout", data={"csrf_token": csrf(admin_client)})
     assert login(admin_client, panel, password="admin").status_code == 200
     assert login(admin_client, panel, password="neues-passwort-123").status_code == 302
+
+
+@pytest.mark.parametrize("weak", ["password", "Password", "change-me", "changeme"])
+def test_password_change_rejects_weak_passwords(admin_client, panel, weak):
+    data = {"csrf_token": csrf(admin_client), "username": "admin",
+            "current_password": "admin", "new_password": weak,
+            "new_password2": weak}
+    response = admin_client.post("/settings/account", data=data, follow_redirects=True)
+    assert response.status_code == 200
+    assert "zu schwach" in response.get_data(as_text=True)
+    # Das alte Passwort gilt weiter.
+    admin_client.post("/logout", data={"csrf_token": csrf(admin_client)})
+    assert login(admin_client, panel, password="admin").status_code == 302
 
 
 def test_post_without_csrf_is_rejected(admin_client, panel):
@@ -603,10 +638,19 @@ def test_apply_rules_builds_lan_bypass_accounting_and_priority(panel, monkeypatc
 
 
 def test_rules_healthy_detects_missing_rule_or_route(panel, monkeypatch):
+    def save_text(*, missing: str | None = None) -> str:
+        lines = [
+            "[0:0] -A FORWARD -j AWG_LAN_ACCT",
+            '[0:0] -A AWG_LAN_ACCT -s 192.168.10.50/32 -o awglan -m comment --comment "awg-panel:up:192.168.10.50" -j RETURN',
+            '[0:0] -A AWG_LAN_ACCT -d 192.168.10.50/32 -i awglan -m comment --comment "awg-panel:down:192.168.10.50" -j RETURN',
+        ]
+        return "\n".join(line for line in lines if missing is None or missing not in line) + "\n"
+
     state = {
         "rules": "100: from 192.168.10.50 lookup 100\n32766: from all lookup main\n",
         "routes": "default dev awglan scope link\n192.168.10.0/24 dev enp1s0 scope link\n",
-        "iptables_rc": 0,
+        "save": save_text(),
+        "save_rc": 0,
     }
 
     def fake_sh(*args):
@@ -614,8 +658,8 @@ def test_rules_healthy_detects_missing_rule_or_route(panel, monkeypatch):
             return panel.subprocess.CompletedProcess(args, 0, state["rules"], "")
         if args[:2] == ("ip", "-4") and args[2:3] == ("route",):
             return panel.subprocess.CompletedProcess(args, 0, state["routes"], "")
-        if args[:1] == ("iptables",):
-            return panel.subprocess.CompletedProcess(args, state["iptables_rc"], "", "")
+        if args[:1] == ("iptables-save",):
+            return panel.subprocess.CompletedProcess(args, state["save_rc"], state["save"], "")
         raise AssertionError(args)
 
     monkeypatch.setattr(panel, "sh", fake_sh)
@@ -628,7 +672,12 @@ def test_rules_healthy_detects_missing_rule_or_route(panel, monkeypatch):
     state["routes"] = "default dev awglan scope link\n"
     assert panel.rules_healthy(["192.168.10.50"]) is False
     state["routes"] = "default dev awglan scope link\n192.168.10.0/24 dev enp1s0 scope link\n"
-    state["iptables_rc"] = 1
+    state["save"] = save_text(missing="up")
+    assert panel.rules_healthy(["192.168.10.50"]) is False
+    state["save"] = save_text(missing="FORWARD")
+    assert panel.rules_healthy(["192.168.10.50"]) is False
+    state["save"] = save_text()
+    state["save_rc"] = 1
     assert panel.rules_healthy(["192.168.10.50"]) is False
     monkeypatch.setattr(panel, "_interface_exists", lambda: False)
     assert panel.rules_healthy(["192.168.10.50"]) is True

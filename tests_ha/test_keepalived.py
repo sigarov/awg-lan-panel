@@ -334,6 +334,22 @@ def test_role_events_discard_overlong_line_and_continue(tmp_path):
     assert offset == path.stat().st_size
 
 
+def test_role_events_rotate_when_over_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr("ha.keepalived.MAX_ROLE_EVENTS_BYTES", 300)
+    for index in range(1, 8):
+        append_role_event(tmp_path, RoleEvent(at=float(index), role=VrrpRole.BACKUP))
+    rotated = tmp_path / (ROLE_EVENTS_FILE + ".1")
+    assert rotated.exists()
+    assert rotated.stat().st_size > 0
+    # Nach der Rotation liest der Agent ab 0: entweder leer oder nur jüngere
+    # BACKUP-Ereignisse (je nachdem, bei welchem Append rotiert wurde).
+    events, offset = read_role_events(tmp_path, 0)
+    assert all(event.role is VrrpRole.BACKUP for event in events)
+    append_role_event(tmp_path, RoleEvent(at=99.0, role=VrrpRole.MASTER))
+    later, _ = read_role_events(tmp_path, offset)
+    assert [event.role for event in later] == [VrrpRole.MASTER]
+
+
 def test_notify_helper_parses_keepalived_arguments(tmp_path):
     runtime = str(tmp_path)
     assert notify.main([

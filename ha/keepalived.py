@@ -45,6 +45,7 @@ HOLD_TRACK_FILE = "hold.track"
 INHIBIT_TRACK_FILE = "inhibit.track"
 ROLE_EVENTS_FILE = "role-events.jsonl"
 ROLE_EVENTS_READ_BYTES = 1_048_576
+MAX_ROLE_EVENTS_BYTES = 1_048_576
 INHIBIT_TRACK_WEIGHT = -254
 
 _INSTANCE_RE = re.compile(r"[A-Za-z0-9_]{1,32}\Z")
@@ -438,6 +439,15 @@ def append_role_event(runtime_dir: Path | str, event: RoleEvent) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+    # /run ist ein tmpfs: die Ereignisdatei darf nicht unbegrenzt wachsen.
+    # Bei Überschreiten wird sie nach <name>.1 rotiert; der Agent beginnt dann
+    # (weil die Datei kürzer als sein Offset ist) wieder bei 0 – nur Historie
+    # geht verloren, der Betrieb nicht.
+    try:
+        if path.stat().st_size > MAX_ROLE_EVENTS_BYTES:
+            os.replace(path, path.with_name(ROLE_EVENTS_FILE + ".1"))
+    except OSError:
+        pass
 
 
 def read_role_events(runtime_dir: Path | str, offset: int) -> tuple[list[RoleEvent], int]:
