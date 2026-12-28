@@ -8,8 +8,7 @@ Linux-Voraussetzung für den späteren Agenten: Der Socket wird an das
 Tunnel-Interface gebunden und optional mit ``SO_MARK`` versehen. Damit die
 Markierung nicht über die normale Host-Route läuft, muss die Host-Node die
 Policy-Regel ``fwmark <mark> lookup <Panel-Tunnel-Tabelle>`` eingerichtet
-haben. Das Übernehmen dieser Regel in den Agenten ist ein eigener,
-noch ausstehender Integrationsschritt. DNS wird nur zur Namensauflösung
+haben; der Agent richtet sie beim Start ein. DNS wird nur zur Namensauflösung
 verwendet; die Nutzlast und die HTTP-Verbindung laufen über den Tunnel.
 """
 
@@ -30,6 +29,7 @@ from urllib.parse import urlsplit
 from .model import IFNAME_RE, ProbeTarget, is_public_unicast_ipv4
 
 MAX_RESPONSE_BYTES = 64 * 1024
+DNS_TIMEOUT_MESSAGE = "Probe-Zeitbudget bei der DNS-Auflösung überschritten."
 _MAX_SO_MARK = 0x7FFFFFFF
 _SO_BINDTODEVICE = getattr(socket, "SO_BINDTODEVICE", 25)
 _SO_MARK = getattr(socket, "SO_MARK", 36)
@@ -178,10 +178,13 @@ def _resolve_bounded(host: str, resolver: Resolver, deadline: float) -> str:
 
     getaddrinfo lässt sich nicht unterbrechen. Der Aufruf läuft deshalb in
     einem Daemon-Thread; die Node erhält rechtzeitig ein negatives Ergebnis.
-    Der spätere Agent sollte die gesamte Probe zusätzlich als killbaren
-    Unterprozess ausführen, damit ein hängender Resolver-Thread nicht über
-    viele Checks hinweg bestehen bleibt.
+    :mod:`ha.probe_exec` führt die Probe in einem killbaren Unterprozess aus
+    und startet den Worker nach mehreren DNS-Zeitüberschreitungen neu, damit
+    hängende Resolver-Threads nicht über viele Checks hinweg bestehen bleiben.
     """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ProbeFailure("Probe-Zeitbudget vor der DNS-Auflösung überschritten.")
     answers: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
 
     def lookup() -> None:
@@ -191,13 +194,10 @@ def _resolve_bounded(host: str, resolver: Resolver, deadline: float) -> str:
             answers.put((False, exc))
 
     threading.Thread(target=lookup, daemon=True, name="awg-ha-probe-dns").start()
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise ProbeFailure("Probe-Zeitbudget vor der DNS-Auflösung überschritten.")
     try:
         successful, payload = answers.get(timeout=remaining)
     except queue.Empty:
-        raise ProbeFailure("Probe-Zeitbudget bei der DNS-Auflösung überschritten.") from None
+        raise ProbeFailure(DNS_TIMEOUT_MESSAGE) from None
     if successful:
         return payload
     raise payload

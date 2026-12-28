@@ -1,7 +1,10 @@
 # syntax=docker/dockerfile:1
 
 # Ubuntu 26.04 passt zum Zielhost und liefert die AmneziaWG-Tools aus dem PPA.
-FROM ubuntu:26.04
+# Basis-Image und PPA-Paket sind gepinnt (Digest = Multi-Arch-Index vom
+# 2026-12-28; Version aus ppa:amnezia/ppa, Suite resolute). Beim Aktualisieren
+# beide Pins gemeinsam prüfen.
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -19,7 +22,8 @@ RUN apt-get update \
         software-properties-common \
     && add-apt-repository -y ppa:amnezia/ppa \
     && apt-get update \
-    && apt-get install -y --no-install-recommends amneziawg-tools \
+    && apt-get install -y --no-install-recommends \
+        amneziawg-tools=1.0.20210914-0~202609140833+ee0f0a9~ubuntu26.04.1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

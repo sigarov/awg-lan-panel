@@ -12,6 +12,9 @@ doppelte JSON-Schlüssel werden abgelehnt. Auf POSIX prüft der Server zusätzli
 Verzeichnis mit Modus 0700 und wird mit 0600 angelegt. Windows kennt keine
 Unix-Sockets in Pythons ``socket``-Modul – dort sind die Protokollfunktionen
 mit ``socket.socketpair()`` testbar, der Server meldet einen klaren Fehler.
+Ein vorhandener Socket wird nur ersetzt, wenn kein Listener antwortet; auf
+POSIX schützt zusätzlich ein ``flock`` auf ``<socket>.lock`` vor parallelen
+Instanzen.
 """
 
 from __future__ import annotations
@@ -27,6 +30,11 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+
+try:
+    import fcntl
+except ImportError:  # Windows hat kein flock
+    fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger("ha.ipc")
 
@@ -50,6 +58,23 @@ class IpcClientError(RuntimeError):
     def __init__(self, message: str, *, code: str = "ipc_error") -> None:
         super().__init__(message)
         self.code = code
+
+
+def _socket_accepts_connections(path: Path) -> bool:
+    """True, wenn unter ``path`` ein aktiver Listener antwortet (oder unklar)."""
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(0.5)
+        probe.connect(os.fspath(path))
+    except (ConnectionRefusedError, FileNotFoundError):
+        return False
+    except OSError:
+        # EACCES, Timeout o. Ä.: nicht sicher verwaist, daher nicht löschen.
+        return True
+    else:
+        return True
+    finally:
+        probe.close()
 
 
 @dataclass(frozen=True)
@@ -202,7 +227,21 @@ class IpcServer(threading.Thread):
         self._accept_timeout = accept_timeout
         self._stop_event = threading.Event()
         self._listener: socket.socket | None = None
+        self._lock_fd: int | None = None
         self.error: BaseException | None = None
+
+    @staticmethod
+    def _acquire_instance_lock(path: Path) -> int | None:
+        if fcntl is None:
+            return None
+        lock_path = path.with_name(path.name + ".lock")
+        descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(descriptor)
+            raise OSError(f"{path} wird bereits von einer anderen Instanz verwendet.") from exc
+        return descriptor
 
     def start_listening(self) -> None:
         """Bindet den Socket synchron, damit Bindefehler sofort sichtbar sind."""
@@ -212,31 +251,44 @@ class IpcServer(threading.Thread):
             raise RuntimeError("Unix-Domain-Sockets sind auf dieser Plattform nicht verfügbar.")
         path = self.socket_path
         path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd = self._acquire_instance_lock(path)
         try:
-            info = os.lstat(path)
-        except FileNotFoundError:
-            info = None
-        if info is not None:
-            if stat.S_ISSOCK(info.st_mode):
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                info = None
+            if info is not None:
+                if not stat.S_ISSOCK(info.st_mode):
+                    raise OSError(f"{path} existiert bereits und ist kein Socket.")
+                if _socket_accepts_connections(path):
+                    raise OSError(
+                        f"{path} wird bereits von einer laufenden Instanz verwendet."
+                    )
                 path.unlink()
-            else:
-                raise OSError(f"{path} existiert bereits und ist kein Socket.")
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        old_umask = os.umask(0o077)
-        try:
-            listener.bind(str(path))
-            listener.listen(16)
-            listener.settimeout(self._accept_timeout)
-        except BaseException:
-            listener.close()
-            raise
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old_umask = os.umask(0o077)
+            try:
+                listener.bind(str(path))
+                listener.listen(16)
+                listener.settimeout(self._accept_timeout)
+            except BaseException:
+                listener.close()
+                raise
+            finally:
+                os.umask(old_umask)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            self._listener = listener
+            self._lock_fd = lock_fd
+            lock_fd = None
         finally:
-            os.umask(old_umask)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-        self._listener = listener
+            if lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
 
     def run(self) -> None:
         try:
@@ -273,18 +325,27 @@ class IpcServer(threading.Thread):
             self.join(timeout)
         listener = self._listener
         self._listener = None
+        owned_socket = listener is not None
         if listener is not None:
             try:
                 listener.close()
             except OSError:
                 pass
-        try:
-            info = os.lstat(self.socket_path)
-        except OSError:
-            return
-        if stat.S_ISSOCK(info.st_mode):
+        if owned_socket:
             try:
-                self.socket_path.unlink()
+                info = os.lstat(self.socket_path)
+            except OSError:
+                info = None
+            if info is not None and stat.S_ISSOCK(info.st_mode):
+                try:
+                    self.socket_path.unlink()
+                except OSError:
+                    pass
+        lock_fd = self._lock_fd
+        self._lock_fd = None
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
             except OSError:
                 pass
 

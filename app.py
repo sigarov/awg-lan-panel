@@ -238,10 +238,14 @@ def traffic_for(ip: str) -> dict[str, dict[str, int]]:
 # Host commands / network
 # --------------------------------------------------------------------------
 
-def sh(*args: str) -> subprocess.CompletedProcess[str]:
+def sh(*args: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
     if not shutil.which(args[0]):
         return subprocess.CompletedProcess(args, 127, "", f"{args[0]} not found")
-    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", f"Zeitüberschreitung nach {timeout:g}s.")
 
 
 def _detail(proc) -> str:
@@ -622,6 +626,9 @@ def validate_conf(text: str) -> str:
             raise ValueError(f"Zeile {lineno}: ungültiger Feldname.")
         if current[0] == "interface" and key.lower() in DROP_IFACE_KEYS:
             continue  # Sicherheits-/Routingfelder werden bewusst nicht übernommen.
+        lowered = key.lower()
+        if any(existing.lower() == lowered for existing, _ in current[1]):
+            raise ValueError(f"Zeile {lineno}: doppeltes Feld '{key}' in [{current[0]}].")
         current[1].append((key, value))
 
     interfaces = [fields for name, fields in sections if name == "interface"]
@@ -797,11 +804,40 @@ def tunnel_info() -> str:
 # Information shown in the UI
 # --------------------------------------------------------------------------
 
+HOSTNAME_TIMEOUT = 0.5
+HOSTNAME_TTL = 300.0
+HOSTNAME_FAILURE_TTL = 60.0
+_HOSTNAME_CACHE: dict[str, tuple[float, str]] = {}
+_HOSTNAME_CACHE_LOCK = threading.Lock()
+
+
 def hostname(ip: str) -> str:
-    try:
-        return socket.gethostbyaddr(ip)[0]
-    except Exception:
-        return ""
+    """Reverse-DNS mit Zeitlimit und Cache (Erfolg 5 min, Fehlschlag 1 min)."""
+    now = time.monotonic()
+    with _HOSTNAME_CACHE_LOCK:
+        cached = _HOSTNAME_CACHE.get(ip)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+    result: list[str] = []
+    done = threading.Event()
+
+    def lookup() -> None:
+        try:
+            result.append(str(socket.gethostbyaddr(ip)[0]))
+        except Exception:
+            pass
+        finally:
+            done.set()
+
+    threading.Thread(target=lookup, daemon=True, name="awg-panel-rdns").start()
+    done.wait(HOSTNAME_TIMEOUT)
+    name = result[0] if result else ""
+    ttl = HOSTNAME_TTL if name else HOSTNAME_FAILURE_TTL
+    with _HOSTNAME_CACHE_LOCK:
+        if len(_HOSTNAME_CACHE) >= 4096:
+            _HOSTNAME_CACHE.clear()
+        _HOSTNAME_CACHE[ip] = (time.monotonic() + ttl, name)
+    return name
 
 
 def neigh() -> dict[str, str]:

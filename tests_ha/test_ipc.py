@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import threading
 
@@ -174,6 +175,53 @@ def test_unix_client_reports_error_response(tmp_path):
         assert "nein" in str(excinfo.value)
     finally:
         server.stop()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix-Sockets nur mit AF_UNIX")
+def test_start_listening_refuses_socket_of_running_instance(tmp_path):
+    path = tmp_path / "agent.sock"
+    first = IpcServer(path, lambda command, args: {"first": True})
+    first.start_listening()
+    first.start()
+    try:
+        second = IpcServer(path, lambda command, args: {"second": True})
+        with pytest.raises(OSError, match="Instanz"):
+            second.start_listening()
+        # Der laufende Server wird weder ersetzt noch gelöscht.
+        assert request(path, "status") == {"ok": True, "result": {"first": True}}
+    finally:
+        first.stop()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix-Sockets nur mit AF_UNIX")
+def test_start_listening_replaces_stale_socket(tmp_path):
+    path = tmp_path / "agent.sock"
+    stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stale.bind(os.fspath(path))
+    stale.close()  # Socket-Datei bleibt ohne aktiven Listener zurück.
+    server = IpcServer(path, lambda command, args: {"ok": True})
+    server.start_listening()
+    server.start()
+    try:
+        assert request(path, "status") == {"ok": True, "result": {"ok": True}}
+    finally:
+        server.stop()
+    assert not path.exists()
+
+
+def test_start_listening_refuses_live_socket_without_unlink(tmp_path, monkeypatch):
+    from ha import ipc
+
+    path = tmp_path / "agent.sock"
+    path.write_bytes(b"belegt")
+    monkeypatch.setattr(ipc, "fcntl", None)
+    monkeypatch.setattr(ipc.socket, "AF_UNIX", 1, raising=False)
+    monkeypatch.setattr(ipc.stat, "S_ISSOCK", lambda mode: True)
+    monkeypatch.setattr(ipc, "_socket_accepts_connections", lambda candidate: True)
+    server = IpcServer(path, lambda command, args: None)
+    with pytest.raises(OSError, match="Instanz"):
+        server.start_listening()
+    assert path.read_bytes() == b"belegt"
 
 
 def test_unavailable_unix_sockets_raise_clear_error(tmp_path):

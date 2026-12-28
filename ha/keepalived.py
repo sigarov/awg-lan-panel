@@ -44,6 +44,7 @@ HEALTH_TRACK_FILE = "health.track"
 HOLD_TRACK_FILE = "hold.track"
 INHIBIT_TRACK_FILE = "inhibit.track"
 ROLE_EVENTS_FILE = "role-events.jsonl"
+ROLE_EVENTS_READ_BYTES = 1_048_576
 INHIBIT_TRACK_WEIGHT = -254
 
 _INSTANCE_RE = re.compile(r"[A-Za-z0-9_]{1,32}\Z")
@@ -411,7 +412,8 @@ def read_role_events(runtime_dir: Path | str, offset: int) -> tuple[list[RoleEve
 
     Ist die Datei verschwunden oder kürzer als der Offset (z. B. ``/run`` nach
     einem Neustart), beginnt das Lesen wieder bei 0. Defekte Zeilen werden
-    übersprungen, ohne den Offset zu blockieren.
+    übersprungen, ohne den Offset zu blockieren. Überlange Zeilen (mehr als
+    1 MiB ohne Zeilenende) werden bis zum nächsten Zeilenende verworfen.
     """
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise ValueError("offset muss eine nicht negative ganze Zahl sein.")
@@ -422,17 +424,44 @@ def read_role_events(runtime_dir: Path | str, offset: int) -> tuple[list[RoleEve
         return [], 0
     if offset > size:
         offset = 0
+    events: list[RoleEvent] = []
     try:
         with path.open("rb") as handle:
-            handle.seek(offset)
-            data = handle.read(1_048_576)
+            while True:
+                handle.seek(offset)
+                data = handle.read(ROLE_EVENTS_READ_BYTES)
+                if not data:
+                    break
+                cut = data.rfind(b"\n")
+                if cut < 0:
+                    if len(data) < ROLE_EVENTS_READ_BYTES:
+                        break  # unvollständige Zeile: auf Zeilenende warten
+                    # Überlange Zeile ohne Zeilenende: bis zum nächsten
+                    # Zeilenende verwerfen, damit der Offset vorrückt.
+                    offset += len(data)
+                    while True:
+                        handle.seek(offset)
+                        chunk = handle.read(ROLE_EVENTS_READ_BYTES)
+                        if not chunk:
+                            break
+                        newline = chunk.find(b"\n")
+                        if newline < 0:
+                            offset += len(chunk)
+                            continue
+                        offset += newline + 1
+                        break
+                    continue
+                complete = data[: cut + 1]
+                offset += len(complete)
+                events.extend(_parse_role_event_lines(complete))
+                if len(data) < ROLE_EVENTS_READ_BYTES:
+                    break
     except OSError:
-        return [], offset
-    cut = data.rfind(b"\n")
-    if cut < 0:
-        return [], offset
-    complete = data[: cut + 1]
-    new_offset = offset + len(complete)
+        return events, offset
+    return events, offset
+
+
+def _parse_role_event_lines(complete: bytes) -> list[RoleEvent]:
     events: list[RoleEvent] = []
     for line in complete.splitlines():
         line = line.strip()
@@ -445,4 +474,4 @@ def read_role_events(runtime_dir: Path | str, offset: int) -> tuple[list[RoleEve
         event = _role_event_from_dict(raw)
         if event is not None:
             events.append(event)
-    return events, new_offset
+    return events

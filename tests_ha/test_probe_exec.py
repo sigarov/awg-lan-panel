@@ -174,6 +174,8 @@ def test_default_runner_uses_module_and_sets_package_path():
         SubprocessProbeRunner(grace=0)
     with pytest.raises(ValueError):
         SubprocessProbeRunner(command=[])
+    with pytest.raises(ValueError):
+        SubprocessProbeRunner(max_dns_timeouts=0)
 
 
 def test_default_runner_really_executes_probe_exec_module():
@@ -255,6 +257,30 @@ def test_persistent_runner_restarts_worker_after_timeout(tmp_path):
         assert "Zeitbudget" in first.error
         second = runner(target, interface="awglan", mark=None, timeout=1.0)
         assert second.ok is True
+    finally:
+        runner.close()
+
+
+def test_persistent_runner_restarts_worker_after_repeated_dns_timeouts():
+    loop_stub = (
+        "import sys, json, os\n"
+        "for line in sys.stdin.buffer:\n"
+        "    print(json.dumps({'ok': False, 'checked_at': 1.0, 'latency_ms': os.getpid(), "
+        "'http_status': None, 'resolved_ip': None, 'bytes_read': 0, "
+        "'error': 'Probe-Zeitbudget bei der DNS-Auflösung überschritten.'}), flush=True)\n"
+    )
+    runner = SubprocessProbeRunner(
+        command=[sys.executable, "-c", loop_stub],
+        grace=2.0,
+        env=dict(os.environ),
+        max_dns_timeouts=2,
+    )
+    target = ProbeTarget(url=PAYLOAD["url"])
+    try:
+        results = [runner(target, interface="awglan", mark=None, timeout=1.0) for _ in range(3)]
+        assert all(r.ok is False and "DNS-Auflösung" in r.error for r in results)
+        assert results[0].latency_ms == results[1].latency_ms  # gleicher Worker
+        assert results[2].latency_ms != results[0].latency_ms  # frischer Worker
     finally:
         runner.close()
 

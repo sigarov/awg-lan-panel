@@ -982,6 +982,8 @@ def test_docker_packaging_contains_ha_and_wires_socket_and_config(tmp_path):
     dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
     assert re.search(r"^COPY\s+ha/\s+\./ha/\s*$", dockerfile, re.M)
     assert re.search(r"^COPY\s+app\.py\s+\./\s*$", dockerfile, re.M)
+    assert re.search(r"^FROM\s+ubuntu:26\.04@sha256:[0-9a-f]{64}\s*$", dockerfile, re.M)
+    assert re.search(r"amneziawg-tools=\S+", dockerfile)
     compose = (root / "compose.yaml").read_text(encoding="utf-8")
     assert "read_only: true" in compose
     assert "- /run/awg-ha-panel:/run/awg-ha-panel" in compose

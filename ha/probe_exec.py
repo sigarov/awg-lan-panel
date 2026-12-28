@@ -10,7 +10,9 @@ Der Unterprozess liest im Einmalmodus genau ein JSON-Objekt von stdin und
 schreibt genau ein :class:`ha.probe.ProbeResult`-JSON-Objekt nach stdout.
 Mit ``--loop`` bleibt er als Worker am Leben und verarbeitet eine JSON-Anfrage
 pro Zeile, damit Python-Start, Importe und der SSL-Kontext nicht bei jeder
-Probe erneut anfallen. Der Runner startet ihn nach Timeout oder Absturz neu::
+Probe erneut anfallen. Der Runner startet ihn nach Timeout, Absturz oder
+mehreren DNS-Zeitüberschreitungen neu (ein hängender ``getaddrinfo``-Thread
+lässt sich nicht abbrechen und würde sonst im Worker akkumulieren)::
 
     {"url": "...", "expect_contains": null, "interface": "awglan",
      "mark": 18513, "timeout": 1.5}
@@ -30,7 +32,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from .model import ProbeTarget
-from .probe import ProbeResult, run_probe
+from .probe import DNS_TIMEOUT_MESSAGE, ProbeResult, run_probe
 
 REQUEST_KEYS = {"url", "expect_contains", "interface", "mark", "timeout"}
 MAX_REQUEST_BYTES = 16 * 1024
@@ -148,10 +150,14 @@ class SubprocessProbeRunner:
         grace: float = 2.0,
         env: Mapping[str, str] | None = None,
         python: str | None = None,
+        max_dns_timeouts: int = 3,
     ) -> None:
         if isinstance(grace, bool) or not isinstance(grace, (int, float)) or not 0 < grace <= 60:
             raise ValueError("grace muss zwischen 0 und 60 Sekunden liegen.")
+        if isinstance(max_dns_timeouts, bool) or not isinstance(max_dns_timeouts, int) or max_dns_timeouts < 1:
+            raise ValueError("max_dns_timeouts muss eine positive ganze Zahl sein.")
         self.grace = float(grace)
+        self.max_dns_timeouts = max_dns_timeouts
         if command is None:
             interpreter = python or sys.executable
             if not interpreter:
@@ -174,6 +180,7 @@ class SubprocessProbeRunner:
         self._process: subprocess.Popen[bytes] | None = None
         self._lines: queue.Queue[Any] | None = None
         self._reader: _LineReader | None = None
+        self._dns_timeouts = 0
 
     def _start_locked(self) -> subprocess.Popen[bytes]:
         process = subprocess.Popen(
@@ -192,6 +199,7 @@ class SubprocessProbeRunner:
         self._process = process
         self._lines = lines
         self._reader = reader
+        self._dns_timeouts = 0
         reader.start()
         return process
 
@@ -201,6 +209,7 @@ class SubprocessProbeRunner:
         self._process = None
         self._lines = None
         self._reader = None
+        self._dns_timeouts = 0
         if process is None:
             return None
         try:
@@ -309,6 +318,13 @@ class SubprocessProbeRunner:
             except (ValueError, UnicodeError, TypeError):
                 self._discard_locked(kill=True)
                 return failure_result("Probe-Unterprozess lieferte kein gültiges Ergebnis.")
+            if result.error == DNS_TIMEOUT_MESSAGE:
+                # Der Worker hat einen hängenden Resolver-Thread zurückgelassen.
+                # Nach N solchen Zeitüberschreitungen wird er stillgelegt; der
+                # nächste Aufruf startet einen frischen Worker.
+                self._dns_timeouts += 1
+                if self._dns_timeouts >= self.max_dns_timeouts:
+                    self._discard_locked()
         elapsed_ms = max(0.0, (time.monotonic() - started) * 1000.0)
         if result.ok:
             return result

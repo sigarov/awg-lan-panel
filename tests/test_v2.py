@@ -4,6 +4,8 @@ import io
 import os
 import shutil
 import sys
+import threading
+import time
 import types
 from datetime import date, timedelta
 from pathlib import Path
@@ -80,6 +82,28 @@ def test_allowed_ips_rejects_ipv6_only_and_invalid_entries(panel):
         panel.validate_conf(sample_conf().replace(
             "AllowedIPs = 0.0.0.0/0, ::/0", "AllowedIPs = 0.0.0.0/0, kein-netz"
         ))
+
+
+def test_conf_rejects_duplicate_keys_in_a_section(panel):
+    with pytest.raises(ValueError, match="doppelt"):
+        panel.validate_conf(sample_conf().replace("MTU = 1376", "MTU = 1376\nMTU = 1400"))
+    with pytest.raises(ValueError, match="doppelt"):
+        panel.validate_conf(sample_conf().replace(
+            "PersistentKeepalive = 25",
+            "PersistentKeepalive = 25\npersistentkeepalive = 30",
+        ))
+    # Verworfene Interface-Felder dürfen mehrfach vorkommen (z. B. PostUp-Hooks).
+    out = panel.validate_conf(sample_conf().replace(
+        "PostUp = touch /tmp/must-not-run", "PostUp = a\nPostUp = b"
+    ))
+    assert "PostUp" not in out
+    # Gleiche Schlüssel in verschiedenen [Peer]-Abschnitten sind erlaubt.
+    second_peer = (
+        f"\n[Peer]\nPublicKey = {wg_key(4)}\nAllowedIPs = 10.0.0.0/8\n"
+        "Endpoint = 192.168.10.98:4310\n"
+    )
+    out = panel.validate_conf(sample_conf() + second_peer)
+    assert out.count("[Peer]") == 2
 
 
 # ---------------------------------------------------------------- login/UI
@@ -252,6 +276,68 @@ def test_index_shows_counters_and_client_config_link(admin_client, panel, monkey
     for expected in ("192.168.10.92", "Heute", "7 Tage", "30 Tage", "Gesamt",
                      "Konfiguration", "Reparieren", "test.fritz.box", "2.0 KB"):
         assert expected in body
+
+
+def test_hostname_uses_cache_and_bounds_slow_lookups(panel, monkeypatch):
+    calls = []
+
+    def fast(ip):
+        calls.append(ip)
+        return ("phone.fritz.box", [], [ip])
+
+    monkeypatch.setattr(panel.socket, "gethostbyaddr", fast)
+    assert panel.hostname("192.168.10.20") == "phone.fritz.box"
+    assert panel.hostname("192.168.10.20") == "phone.fritz.box"
+    assert calls == ["192.168.10.20"]
+
+    release = threading.Event()
+
+    def slow(ip):
+        calls.append(ip)
+        release.wait(5.0)
+        return ("spaet.fritz.box", [], [ip])
+
+    monkeypatch.setattr(panel.socket, "gethostbyaddr", slow)
+    monkeypatch.setattr(panel, "HOSTNAME_TIMEOUT", 0.05)
+    started = time.monotonic()
+    try:
+        assert panel.hostname("192.168.10.21") == ""
+        assert time.monotonic() - started < 1.0
+        # Der Fehlschlag wird kurz gecacht: kein neuer Thread je Seitenaufruf.
+        assert panel.hostname("192.168.10.21") == ""
+        assert calls.count("192.168.10.21") == 1
+    finally:
+        release.set()
+
+
+# ----------------------------------------------------------------- commands
+
+def test_sh_passes_timeout_and_reports_timeout(panel, monkeypatch):
+    seen = {}
+
+    def fake_run(args, **kwargs):
+        seen.update(args=args, **kwargs)
+        raise panel.subprocess.TimeoutExpired(cmd=args, timeout=kwargs.get("timeout"))
+
+    monkeypatch.setattr(panel.shutil, "which", lambda n: "/usr/bin/ip")
+    monkeypatch.setattr(panel.subprocess, "run", fake_run)
+    result = panel.sh("ip", "route")
+    assert seen["timeout"] == 15.0
+    assert result.returncode == 124
+    assert result.stdout == ""
+    assert "Zeitüberschreitung" in result.stderr
+
+    result = panel.sh("ip", "route", timeout=2.5)
+    assert seen["timeout"] == 2.5
+    assert result.returncode == 124
+
+
+def test_sh_real_timeout_terminates_hung_command(panel):
+    started = time.monotonic()
+    result = panel.sh(sys.executable, "-c", "import time; time.sleep(30)", timeout=0.2)
+    assert result.returncode == 124
+    assert "Zeitüberschreitung" in result.stderr
+    assert time.monotonic() - started < 10.0
 
 
 # ------------------------------------------------------------------ traffic

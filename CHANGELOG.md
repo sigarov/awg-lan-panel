@@ -19,7 +19,32 @@
   vorher noch keine Dateien existierten.
 - **HA-Socket-Defaults vereinheitlicht:** Agent, `ha.ctl` und Unit verwenden
   standardmäßig `/run/awg-ha-panel/agent.sock`.
-- **Tests:** Unit-Tests für alle fünf Punkte ergänzt.
+- **Robustheit Probe/DNS:** Der Probe-Worker (`ha.probe_exec`) wird nach
+  jeweils drei DNS-Zeitüberschreitungen (`max_dns_timeouts`) stillgelegt und
+  beim nächsten Aufruf neu gestartet, damit hängende `getaddrinfo`-Threads
+  nicht akkumulieren. Der DNS-Thread startet nur noch mit verbleibendem
+  Zeitbudget.
+- **Überlange Keepalived-Ereigniszeilen:** `read_role_events` verwirft Zeilen
+  über 1 MiB bis zum nächsten Zeilenende und rückt den Offset vor, statt
+  dauerhaft zu blockieren.
+- **IPC-Socket-Übernahme:** `IpcServer.start_listening` übernimmt einen
+  vorhandenen Socket nur, wenn er verwaist ist (Instanz-Lock per `flock` plus
+  Verbindungstest); ein laufender Agent wird nicht mehr verdrängt. `stop`
+  entfernt nur selbst gebundene Sockets.
+- **Konfig-Duplikate:** `validate_conf` lehnt doppelte Felder innerhalb eines
+  Abschnitts (case-insensitiv) ab; bewusst verworfene Interface-Felder wie
+  `PostUp` dürfen weiterhin mehrfach vorkommen.
+- **Reverse-DNS mit Limit:** `hostname()` löst mit 0,5 s Zeitlimit auf und
+  cacht Erfolge 5 Minuten, Fehlschläge 1 Minute – kein blockierender Lookup
+  je Gerät und Seitenaufruf mehr.
+- **Subprozess-Timeout im Panel:** `sh()` beendet `ip`/`iptables`/`awg`-Aufrufe
+  nach 15 s (optionales `timeout`) und meldet Code 124 statt zu hängen.
+- **Supply Chain gepinnt:** Das `Dockerfile` verwendet
+  `ubuntu:26.04@sha256:a8417def…` (Multi-Arch-Index) und bindet
+  `amneziawg-tools` an die PPA-Version
+  `1.0.20210914-0~202609140833+ee0f0a9~ubuntu26.04.1`.
+- **Tests:** Unit-Tests für alle Punkte ergänzt (A1–A3, B1, C2 sowie A4–A7,
+  B2–B4).
 
 ## 2.2.1 – Weniger CPU-Last, VM-Betrieb dokumentiert
 

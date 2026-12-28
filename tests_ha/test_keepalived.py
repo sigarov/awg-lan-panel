@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -304,6 +305,33 @@ def test_role_events_wait_for_complete_lines_and_skip_garbage(tmp_path):
     assert advanced == path.stat().st_size
     with pytest.raises(ValueError):
         read_role_events(runtime, -1)
+
+
+def test_role_events_discard_overlong_line_and_continue(tmp_path):
+    runtime = tmp_path / "run"
+    runtime.mkdir()
+    path = runtime / ROLE_EVENTS_FILE
+    event_line = json.dumps(
+        RoleEvent(at=2.0, role=VrrpRole.MASTER, priority=150).to_dict(),
+        separators=(",", ":"),
+    ).encode("utf-8") + b"\n"
+
+    # Zeile wächst schrittweise über das 1-MiB-Limit hinaus, ohne Newline.
+    path.write_bytes(b"x" * 1_100_000)
+    events, offset = read_role_events(runtime, 0)
+    assert events == []
+    assert offset == path.stat().st_size
+    with path.open("ab") as handle:
+        handle.write(b"\n" + event_line)
+    events, offset = read_role_events(runtime, offset)
+    assert [event.role for event in events] == [VrrpRole.MASTER]
+    assert offset == path.stat().st_size
+
+    # Überlange Zeile und gültige Zeile in einem Aufruf: Rest wird verworfen.
+    path.write_bytes(b"x" * (1_048_576 + 10) + b"\n" + event_line)
+    events, offset = read_role_events(runtime, 0)
+    assert [event.role for event in events] == [VrrpRole.MASTER]
+    assert offset == path.stat().st_size
 
 
 def test_notify_helper_parses_keepalived_arguments(tmp_path):
