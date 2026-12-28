@@ -43,8 +43,18 @@
   `ubuntu:26.04@sha256:a8417def…` (Multi-Arch-Index) und bindet
   `amneziawg-tools` an die PPA-Version
   `1.0.20210914-0~202609140833+ee0f0a9~ubuntu26.04.1`.
+- **Panel-Port konfigurierbar:** `PANEL_PORT` (Standard `8080`) steuert den
+  Waitress-Listener und den Container-Healthcheck; Compose, `.env.example`
+  und README sind ergänzt.
+- **Konsistenz/Pflege:** Gemeinsame Helfer für doppelte JSON-Schlüssel,
+  Epoch-/Zahlenvalidierung und Fehlermeldungskürzung liegen in
+  `ha/common.py`. Das irreführende `ha.__version__` (0.2.0) ist entfernt,
+  `VipPool` ist ausdrücklich als vorbereiteter Baustein markiert, und die
+  Zeitzone wird gecacht (weniger SQLite-Verbindungen in
+  `traffic_for`/`local_today`). Der veraltete Probe-Docstring und ein toter
+  `finally`-Zweig in `keepalived.py` sind bereinigt.
 - **Tests:** Unit-Tests für alle Punkte ergänzt (A1–A3, B1, C2 sowie A4–A7,
-  B2–B4).
+  B2–B4 und C1/C3–C6/B5).
 
 ## 2.2.1 – Weniger CPU-Last, VM-Betrieb dokumentiert
 

@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .common import strict_object
+
 try:
     import fcntl
 except ImportError:  # Windows hat kein flock
@@ -83,15 +85,6 @@ class Request:
     args: dict[str, Any]
 
 
-def _strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"doppelter Schlüssel {key!r}")
-        result[key] = value
-    return result
-
-
 def parse_request(raw: bytes | bytearray | str) -> Request:
     if isinstance(raw, str):
         raw = raw.encode("utf-8")
@@ -106,7 +99,7 @@ def parse_request(raw: bytes | bytearray | str) -> Request:
     if not text:
         raise IpcError("bad_request", "Leere Anfrage.")
     try:
-        data = json.loads(text, object_pairs_hook=_strict_object)
+        data = json.loads(text, object_pairs_hook=strict_object)
     except ValueError:
         raise IpcError("bad_request", "Anfrage ist kein gültiges JSON.") from None
     if not isinstance(data, dict):

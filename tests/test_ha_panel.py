@@ -989,6 +989,8 @@ def test_docker_packaging_contains_ha_and_wires_socket_and_config(tmp_path):
     assert "- /run/awg-ha-panel:/run/awg-ha-panel" in compose
     assert "AWG_HA_SOCKET: /run/awg-ha-panel/agent.sock" in compose
     assert "AWG_HA_CONFIG_DIR: /config/ha" in compose
+    assert "PANEL_PORT: ${PANEL_PORT:-8080}" in compose
+    assert "PANEL_PORT" in dockerfile
     assert "/etc/awg-lan-panel-ha:/config/ha" in compose
     unit = (root / "ha" / "deploy" / "awg-lan-panel-ha-agent.service").read_text(encoding="utf-8")
     assert "--socket /run/awg-ha-panel/agent.sock" in unit

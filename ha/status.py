@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from .agentstate import AgentState
+from .common import single_line
 from .model import ClusterConfig, NodeConfig
 from .state import evaluate_priority
 
@@ -33,9 +34,7 @@ def build_status(
     for key in ("config", "keepalived", "routing", "probe"):
         value = None if errors is None else errors.get(key)
         if value is not None:
-            value = " ".join(str(value).split())
-            if len(value) > MAX_ERROR_LENGTH:
-                value = value[: MAX_ERROR_LENGTH - 1] + "…"
+            value = single_line(value, limit=MAX_ERROR_LENGTH)
         error_map[key] = value
     return {
         "now": float(now),

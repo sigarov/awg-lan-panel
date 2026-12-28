@@ -309,7 +309,6 @@ class KeepalivedInstaller:
 
         candidate = self.candidate_path()
         atomic_write_text(candidate, config_text, mode=0o644)
-        replaced = False
         try:
             tested = self.runner(
                 [self.keepalived_bin, "--config-test", f"--use-file={candidate}"]
@@ -319,7 +318,6 @@ class KeepalivedInstaller:
                     "keepalived --config-test lehnt die Konfiguration ab: " + detail(tested)
                 )
             os.replace(candidate, self.config_path)
-            replaced = True
             reloaded = self.runner(list(self.reload_command))
             if reloaded.returncode != 0:
                 raise KeepalivedError(
@@ -331,10 +329,6 @@ class KeepalivedInstaller:
             try:
                 candidate.unlink(missing_ok=True)
             except OSError:
-                pass
-            if not replaced:
-                # Die alte Konfiguration ist unangetastet; ein Kandidat wird
-                # nicht aufgeräumt, falls er nicht geschrieben werden konnte.
                 pass
 
 

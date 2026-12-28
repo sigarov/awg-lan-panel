@@ -227,6 +227,7 @@ Die mitgelieferte `.env.example` dokumentiert die wichtigsten Werte; eine
 | `CLIENT_DNS` | `1.1.1.1, 9.9.9.9` | DNS-Empfehlung auf der Client-Seite |
 | `SAMPLE_INTERVAL` | `30` | Sekunden zwischen Zählerproben |
 | `SPEED_INTERVAL` | `2` | Sekunden zwischen Geschwindigkeitsproben (Mbit/s), nur bei geöffneter Geräteseite |
+| `PANEL_PORT` | `8080` | HTTP-Port des Panels im Host-Netz (auch für den Container-Healthcheck) |
 | `PANEL_THREADS` | `8` | Waitress-Threads für HTTP-Anfragen |
 | `PANEL_LOGIN_MAX_FAILURES` | `5` | Fehlversuche pro Client-IP und Benutzername bis zur Login-Sperre |
 | `PANEL_LOGIN_LOCKOUT` | `30` | Erste Sperrzeit in Sekunden; verdoppelt sich je weiterem Fehlversuch |

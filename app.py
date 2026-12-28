@@ -55,7 +55,6 @@ LOGIN_LOCKOUT_BASE = max(0.0, float(os.environ.get("PANEL_LOGIN_LOCKOUT", "30"))
 LOGIN_LOCKOUT_MAX = max(LOGIN_LOCKOUT_BASE, float(os.environ.get("PANEL_LOGIN_LOCKOUT_MAX", "900")))
 FORWARD_FILE = Path("/proc/sys/net/ipv4/ip_forward")
 TUNNEL_CONF = Path(os.environ.get("PANEL_TUNNEL_CONF", str(DATA_DIR / f"{DEV}.conf")))
-PORT = 8080
 HA_CONFIG_DIR = Path(os.environ.get("AWG_HA_CONFIG_DIR", str(DATA_DIR / "ha")))
 HA_SOCKET = Path(os.environ.get("AWG_HA_SOCKET", "/run/awg-ha-panel/agent.sock"))
 HA_IPC_TIMEOUT = float(os.environ.get("AWG_HA_TIMEOUT", "5"))
@@ -84,6 +83,21 @@ SPEED_LOCK = threading.Lock()
 _speed_prev: dict[str, tuple[int, int, float]] = {}
 _speed_state: dict[str, dict[str, float | None]] = {}
 _speed_last_poll = 0.0
+_TZ_CACHE: dict[Path, str] = {}
+
+
+def _port_from_env(raw: str | None) -> int:
+    value = (raw or "").strip() or "8080"
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise ValueError(f"PANEL_PORT muss eine ganze Zahl sein: {value!r}") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("PANEL_PORT muss zwischen 1 und 65535 liegen.")
+    return port
+
+
+PORT = _port_from_env(os.environ.get("PANEL_PORT"))
 
 
 class PanelError(RuntimeError):
@@ -131,6 +145,7 @@ def init_db() -> None:
                          ("admin", generate_password_hash("admin", method="pbkdf2:sha256")))
         if _get_setting_conn(conn, "timezone", "") == "":
             conn.execute("INSERT OR REPLACE INTO settings VALUES('timezone','Europe/Berlin')")
+        _TZ_CACHE[DB_PATH] = _get_setting_conn(conn, "timezone", "Europe/Berlin")
         if not _get_setting_conn(conn, "legacy_import_done", ""):
             for ip in _read_legacy_list():
                 conn.execute("INSERT OR IGNORE INTO clients(ip,created_at) VALUES(?,?)", (ip, _now_iso()))
@@ -150,6 +165,8 @@ def get_setting(key: str, default: str = "") -> str:
 def set_setting(key: str, value: str) -> None:
     with db() as conn:
         conn.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, value))
+    if key == "timezone":
+        _TZ_CACHE[DB_PATH] = value
 
 
 def _read_legacy_list() -> list[str]:
@@ -191,8 +208,16 @@ def _write_legacy(ips: list[str]) -> None:
         raise
 
 
+def _timezone_name() -> str:
+    tz_name = _TZ_CACHE.get(DB_PATH)
+    if tz_name is None:
+        tz_name = get_setting("timezone", "Europe/Berlin")
+        _TZ_CACHE[DB_PATH] = tz_name
+    return tz_name
+
+
 def local_today(day_offset: int = 0) -> str:
-    tz_name = get_setting("timezone", "Europe/Berlin")
+    tz_name = _timezone_name()
     try:
         tz = ZoneInfo(tz_name)
     except ZoneInfoNotFoundError:

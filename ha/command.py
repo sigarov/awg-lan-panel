@@ -11,6 +11,8 @@ import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from .common import single_line
+
 
 @dataclass(frozen=True)
 class CommandResult:
@@ -39,9 +41,5 @@ def run_command(args: Sequence[str], *, timeout: float = 15.0) -> CommandResult:
 
 def detail(result: CommandResult, *, limit: int = 280) -> str:
     """Kurze, einzeilige Fehlerbeschreibung für Statusmeldungen."""
-    text = " ".join((result.stderr or result.stdout or "").split())
-    if not text:
-        text = f"Exit-Code {result.returncode}"
-    if len(text) > limit:
-        text = text[: limit - 1] + "…"
-    return text
+    text = single_line(result.stderr or result.stdout or "", limit=limit)
+    return text or f"Exit-Code {result.returncode}"

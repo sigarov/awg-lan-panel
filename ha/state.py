@@ -18,6 +18,7 @@ from .model import (
     MAX_VRRP_PRIORITY,
     MIN_BASE_PRIORITY,
 )
+from .common import bounded_int, epoch as _epoch
 
 
 class HealthState(str, Enum):
@@ -50,34 +51,14 @@ class DisplayRole(str, Enum):
     UNKNOWN = "UNKNOWN"
 
 
-def _epoch(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} muss eine Zahl sein.")
-    try:
-        result = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"{name} muss eine endliche, nicht negative Zeit sein.") from exc
-    if not math.isfinite(result) or result < 0:
-        raise ValueError(f"{name} muss eine endliche, nicht negative Zeit sein.")
-    return result
-
-
 def _threshold(value: Any, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 20:
-        raise ValueError(f"{name} muss eine ganze Zahl zwischen 1 und 20 sein.")
-    return value
+    return bounded_int(value, name, minimum=1, maximum=20)
 
 
 def _base_priority(value: Any) -> int:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or not MIN_BASE_PRIORITY <= value <= MAX_BASE_PRIORITY
-    ):
-        raise ValueError(
-            f"base_priority muss zwischen {MIN_BASE_PRIORITY} und {MAX_BASE_PRIORITY} liegen."
-        )
-    return value
+    return bounded_int(
+        value, "base_priority", minimum=MIN_BASE_PRIORITY, maximum=MAX_BASE_PRIORITY
+    )
 
 
 @dataclass

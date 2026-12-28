@@ -258,6 +258,7 @@ The optional `.env` file can override the defaults used by `compose.yaml`.
 | `CLIENT_DNS` | `1.1.1.1, 9.9.9.9` | DNS suggestion shown on client pages |
 | `SAMPLE_INTERVAL` | `30` | Seconds between counter samples |
 | `SPEED_INTERVAL` | `2` | Seconds between speed samples while the device page is open |
+| `PANEL_PORT` | `8080` | HTTP port of the panel in host networking (also used by the container healthcheck) |
 | `PANEL_THREADS` | `8` | Waitress threads serving HTTP requests |
 | `PANEL_LOGIN_MAX_FAILURES` | `5` | Failed logins per client IP and username before lockout |
 | `PANEL_LOGIN_LOCKOUT` | `30` | Initial lockout in seconds; doubles with each further failed attempt |

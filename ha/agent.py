@@ -38,6 +38,7 @@ from .agentstate import (
     StateStore,
 )
 from .command import run_command
+from .common import single_line
 from .fileutil import ensure_directory
 from .ipc import IpcError, IpcServer
 from .keepalived import (
@@ -54,7 +55,7 @@ from .probe import ProbeResult
 from .probe_exec import SubprocessProbeRunner
 from .routing import ProbeRoute, RoutingError, RoutingSetup
 from .state import HealthState, HealthTracker
-from .status import build_status
+from .status import MAX_ERROR_LENGTH, build_status
 
 log = logging.getLogger("ha.agent")
 
@@ -71,7 +72,7 @@ DEFAULT_RELOAD_COMMAND = ("systemctl", "reload-or-restart", "keepalived")
 
 TICK_SECONDS = 0.2
 RETRY_SECONDS = 5.0
-ERROR_MESSAGE_LIMIT = 400
+ERROR_MESSAGE_LIMIT = MAX_ERROR_LENGTH
 
 
 class ConfigError(RuntimeError):
@@ -118,10 +119,7 @@ class AgentSettings:
 
 
 def _short(text: str) -> str:
-    collapsed = " ".join(str(text).split())
-    if len(collapsed) > ERROR_MESSAGE_LIMIT:
-        collapsed = collapsed[: ERROR_MESSAGE_LIMIT - 1] + "…"
-    return collapsed
+    return single_line(text, limit=ERROR_MESSAGE_LIMIT)
 
 
 def load_config_files(config_dir: Path | str) -> tuple[NodeConfig, ClusterConfig]:

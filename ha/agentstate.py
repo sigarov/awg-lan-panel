@@ -14,7 +14,6 @@ deaktivierter HA.
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import time
@@ -22,6 +21,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .common import bounded_int as _plain_int
+from .common import epoch as _epoch
+from .common import optional_epoch as _optional_epoch
+from .common import strict_object as _strict_object
 from .fileutil import atomic_write_bytes
 from .probe import ProbeResult
 from .state import AdministrativeState, HealthTracker, VrrpRole
@@ -35,15 +38,6 @@ _HEX_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 
 class StateCorrupt(ValueError):
     """Die Zustandsdatei ist unlesbar oder verletzt das Schema."""
-
-
-def _strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"doppelter Schlüssel {key!r}")
-        result[key] = value
-    return result
 
 
 def _object(
@@ -64,30 +58,6 @@ def _object(
     if unknown:
         raise ValueError(f"{where}: unbekannte Felder: {', '.join(sorted(unknown))}")
     return raw
-
-
-def _epoch(value: Any, where: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{where} muss eine Zahl sein.")
-    try:
-        result = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"{where} ist ungültig.") from exc
-    if not math.isfinite(result) or result < 0:
-        raise ValueError(f"{where} muss endlich und nicht negativ sein.")
-    return result
-
-
-def _optional_epoch(value: Any, where: str) -> float | None:
-    if value is None:
-        return None
-    return _epoch(value, where)
-
-
-def _plain_int(value: Any, where: str, *, minimum: int, maximum: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
-        raise ValueError(f"{where} muss eine ganze Zahl zwischen {minimum} und {maximum} sein.")
-    return value
 
 
 @dataclass(frozen=True)

@@ -223,7 +223,25 @@ def test_main_passes_configurable_threads_to_waitress(panel, monkeypatch):
     assert panel.main() == 0
     assert panel.THREADS >= 8
     assert captured["threads"] == panel.THREADS
+    assert captured["port"] == panel.PORT
     assert started and started[0]["daemon"] is True
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    (None, 8080),
+    ("", 8080),
+    ("  ", 8080),
+    ("2388", 2388),
+    (" 65535 ", 65535),
+])
+def test_panel_port_from_env_accepts_valid_values(panel, raw, expected):
+    assert panel._port_from_env(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["0", "65536", "-1", "abc"])
+def test_panel_port_from_env_rejects_invalid_values(panel, raw):
+    with pytest.raises(ValueError):
+        panel._port_from_env(raw)
 
 
 def test_login_works_and_settings_reachable(admin_client, panel):
@@ -355,6 +373,43 @@ def test_traffic_totals_use_calendar_days(panel, monkeypatch):
     assert result["d30"] == {"up": 1 + 10 + 100 + 1000, "down": 2 + 20 + 200 + 2000}
     assert result["all"]["up"] == 11111
     assert result["all"]["down"] == 22222
+
+
+def test_traffic_uses_cached_timezone_and_one_db_connection(panel, monkeypatch):
+    with panel.db() as conn:
+        conn.execute("INSERT INTO traffic VALUES('192.168.10.92',?,?,?)",
+                     (panel.local_today(), 1000, 2000))
+    connects = []
+    real_connect = panel.sqlite3.connect
+
+    def counting_connect(*args, **kwargs):
+        connects.append(args)
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(panel.sqlite3, "connect", counting_connect)
+    assert panel.local_today() == panel.local_today(0)
+    assert connects == []
+    assert panel.traffic_for("192.168.10.92")["today"] == {"up": 1000, "down": 2000}
+    assert len(connects) == 1
+
+
+def test_add_traffic_uses_cached_timezone(panel, monkeypatch):
+    connects = []
+    real_connect = panel.sqlite3.connect
+
+    def counting_connect(*args, **kwargs):
+        connects.append(args)
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(panel.sqlite3, "connect", counting_connect)
+    panel.add_traffic("192.168.10.92", 10, 20)
+    assert len(connects) == 1
+    assert panel.traffic_for("192.168.10.92")["today"] == {"up": 10, "down": 20}
+
+
+def test_set_setting_timezone_updates_cache(panel):
+    panel.set_setting("timezone", "UTC")
+    assert panel._TZ_CACHE[panel.DB_PATH] == "UTC"
 
 
 def test_samples_add_only_the_delta(panel, monkeypatch):

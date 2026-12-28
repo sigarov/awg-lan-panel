@@ -4,7 +4,7 @@ Der Datenverkehr wird nicht über den Handshake-Zustand abgeleitet: Das Modul
 lädt eine HTTP-Antwort und prüft Status, optional einen Inhaltsmarker und die
 tatsächlich empfangene Nutzlast.
 
-Linux-Voraussetzung für den späteren Agenten: Der Socket wird an das
+Linux-Voraussetzung für den Agenten: Der Socket wird an das
 Tunnel-Interface gebunden und optional mit ``SO_MARK`` versehen. Damit die
 Markierung nicht über die normale Host-Route läuft, muss die Host-Node die
 Policy-Regel ``fwmark <mark> lookup <Panel-Tunnel-Tabelle>`` eingerichtet
@@ -26,9 +26,11 @@ from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from .common import single_line
 from .model import IFNAME_RE, ProbeTarget, is_public_unicast_ipv4
 
 MAX_RESPONSE_BYTES = 64 * 1024
+PROBE_ERROR_MAX_LENGTH = 240
 DNS_TIMEOUT_MESSAGE = "Probe-Zeitbudget bei der DNS-Auflösung überschritten."
 _MAX_SO_MARK = 0x7FFFFFFF
 _SO_BINDTODEVICE = getattr(socket, "SO_BINDTODEVICE", 25)
@@ -116,7 +118,9 @@ class ProbeResult:
         if isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= MAX_RESPONSE_BYTES:
             raise ValueError("ProbeResult.bytes_read ist ungültig.")
         error = raw["error"]
-        if error is not None and (not isinstance(error, str) or len(error) > 240):
+        if error is not None and (
+            not isinstance(error, str) or len(error) > PROBE_ERROR_MAX_LENGTH
+        ):
             raise ValueError("ProbeResult.error ist ungültig.")
         return cls(
             ok=raw["ok"],
@@ -134,8 +138,7 @@ def _clean_error(exc: BaseException) -> str:
         text = str(exc)
     else:
         text = f"{type(exc).__name__}: {exc}"
-    text = " ".join(text.split())
-    return (text[:237] + "…") if len(text) > 237 else text
+    return single_line(text, limit=PROBE_ERROR_MAX_LENGTH)
 
 
 def resolve_public_ipv4(host: str, resolver: Resolver = socket.getaddrinfo) -> str:

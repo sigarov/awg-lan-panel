@@ -10,13 +10,14 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
-import math
 import re
 import secrets
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import SplitResult, urlsplit, urlunsplit
+
+from .common import bounded_int, bounded_number, strict_object
 
 SCHEMA_VERSION = 1
 
@@ -78,23 +79,17 @@ def _check_keys(
 
 
 def _int(value: Any, field: str, minimum: int, maximum: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        _fail(field, "muss eine ganze Zahl sein.")
-    if not minimum <= value <= maximum:
-        _fail(field, f"muss zwischen {minimum} und {maximum} liegen.")
-    return value
+    try:
+        return bounded_int(value, field, minimum=minimum, maximum=maximum)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from None
 
 
 def _number(value: Any, field: str, minimum: float, maximum: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        _fail(field, "muss eine Zahl sein.")
     try:
-        result = float(value)
-    except OverflowError:
-        _fail(field, f"muss zwischen {minimum:g} und {maximum:g} liegen.")
-    if not math.isfinite(result) or not minimum <= result <= maximum:
-        _fail(field, f"muss zwischen {minimum:g} und {maximum:g} liegen.")
-    return result
+        return bounded_number(value, field, minimum=minimum, maximum=maximum)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from None
 
 
 def _boolean(value: Any, field: str) -> bool:
@@ -245,12 +240,10 @@ def _normalize_url(value: Any, field: str) -> str:
 
 def _strict_json_loads(text: str) -> Any:
     def no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValidationError(f"JSON: doppelter Schlüssel {key!r}.")
-            result[key] = value
-        return result
+        try:
+            return strict_object(pairs)
+        except ValueError as exc:
+            raise ValidationError(f"JSON: {exc}.") from None
 
     try:
         return json.loads(text, object_pairs_hook=no_duplicates)
@@ -592,7 +585,11 @@ def validate_pair(local: NodeConfig, peer: NodeConfig, cluster: ClusterConfig) -
 
 @dataclass(frozen=True)
 class VipPool:
-    """Der ausschließlich für VIPs vorgesehene Adressbereich der A-Node."""
+    """Vorbereiteter, ausschließlich für VIPs vorgesehener Adressbereich der A-Node.
+
+    Das Modell ist validiert und getestet, wird im HA-Formular aber noch nicht
+    für VIP-Vorschläge verwendet; die Anbindung ist ein eigenes Feature.
+    """
 
     start: str
     end: str

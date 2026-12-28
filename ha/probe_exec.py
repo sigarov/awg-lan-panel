@@ -31,8 +31,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from .common import single_line
 from .model import ProbeTarget
-from .probe import DNS_TIMEOUT_MESSAGE, ProbeResult, run_probe
+from .probe import DNS_TIMEOUT_MESSAGE, PROBE_ERROR_MAX_LENGTH, ProbeResult, run_probe
 
 REQUEST_KEYS = {"url", "expect_contains", "interface", "mark", "timeout"}
 MAX_REQUEST_BYTES = 16 * 1024
@@ -41,9 +42,7 @@ _EOF = object()
 
 
 def failure_result(message: str, *, checked_at: float | None = None) -> ProbeResult:
-    text = " ".join(str(message).split())
-    if len(text) > 237:
-        text = text[:236] + "…"
+    text = single_line(message, limit=PROBE_ERROR_MAX_LENGTH)
     return ProbeResult(
         ok=False,
         checked_at=float(time.time() if checked_at is None else checked_at),
