@@ -92,8 +92,8 @@
   in `.env.example` und beiden READMEs ergänzt; fester `PANEL_SECRET`
   ausdrücklich empfohlen.
 - **Docker-Image:** `sigarov/awg-lan-panel:2.2.2` und `latest` enthalten
-  diesen Stand (amd64/arm64); Digest wird nach der Veröffentlichung
-  nachgetragen.
+  diesen Stand (amd64/arm64). Digest:
+  `sha256:a66692f9c5c8f630186130c980eb4a8f8b6914fa558a6d6b942753d07b72ef9c`.
 
 ## 2.2.1 – Weniger CPU-Last, VM-Betrieb dokumentiert
 
