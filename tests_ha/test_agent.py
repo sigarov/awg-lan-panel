@@ -462,9 +462,13 @@ def test_replaced_config_file_with_same_mtime_and_size_is_detected(
     assert len(calls) == 1
 
     cluster_file = host.paths.config_dir / "cluster.json"
-    new_cluster = make_cluster_obj.with_devices(("192.168.10.50", "192.168.10.60"), 4)
+    original = cluster_file.read_text(encoding="utf-8")
+    # Ersatz mit IDENTISCHER Größe und wiederhergestellter mtime: nur die
+    # Inode ändert sich (Revision 3 -> 4, ein Zeichen bleibt ein Zeichen).
     replacement = tmp_path / "replacement.json"
-    replacement.write_text(json.dumps(new_cluster.to_dict()), encoding="utf-8")
+    replacement.write_text(
+        original.replace('"revision": 3', '"revision": 4', 1), encoding="utf-8"
+    )
     # mtime und Größe der alten Datei exakt wiederherstellen.
     stat_before = cluster_file.stat()
     os.replace(replacement, cluster_file)
