@@ -1,7 +1,7 @@
 [![CI](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml)
 # AWG LAN Panel
 
-**Version 2.2.2** · [Source code](https://github.com/sigarov/awg-lan-panel) · [Deutsch](README.de.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
+**Version 2.2.3** · [Source code](https://github.com/sigarov/awg-lan-panel) · [Deutsch](README.de.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
 
 A small, self-hosted web panel that routes **selected LAN devices** through an
 **AmneziaWG client tunnel** on a Linux host. You choose devices by IPv4 address
@@ -32,7 +32,7 @@ LAN device ──gateway──▶ Ubuntu host (panel + awglan client) ──▶ 
 The published image is **[sigarov/awg-lan-panel](https://hub.docker.com/r/sigarov/awg-lan-panel)**:
 
 ```bash
-docker pull sigarov/awg-lan-panel:2.2.2   # pinned
+docker pull sigarov/awg-lan-panel:2.2.3   # pinned
 # or
 docker pull sigarov/awg-lan-panel:latest
 ```
@@ -41,9 +41,9 @@ docker pull sigarov/awg-lan-panel:latest
 - Based on Ubuntu 26.04; includes `amneziawg-tools` (`awg`, `awg-quick`),
   `amneziawg-go` (userspace tunnel fallback), `iproute2`, `iptables`,
   `conntrack`, Python 3.14, Flask and Waitress
-- Current digest: `sha256:a66692f9c5c8f630186130c980eb4a8f8b6914fa558a6d6b942753d07b72ef9c`
-- `2.2.2` is pinned; `latest` currently points to the same image
-- Older tags `1.0.0`–`2.2.1` remain available (`2.1.2` and earlier without HA)
+- Current digest: `sha256:a66692f9c5c8f630186130c980eb4a8f8b6914fa558a6d6b942753d07b72ef9c` (2.2.2; 2.2.3 digest follows after publication)
+- `2.2.3` is pinned; `latest` currently points to the same image
+- Older tags `1.0.0`–`2.2.2` remain available (`2.1.2` and earlier without HA)
 
 ## Features
 
@@ -118,7 +118,7 @@ Alternatively, use this standalone `compose.yaml` with the published image:
 ```yaml
 services:
   awg-lan-panel:
-    image: sigarov/awg-lan-panel:2.2.2
+    image: sigarov/awg-lan-panel:2.2.3
     container_name: awg-lan-panel
     restart: unless-stopped
     init: true
@@ -167,7 +167,7 @@ shows the values to enter on the device.
 To build the image from source instead of pulling it:
 
 ```bash
-docker build -t sigarov/awg-lan-panel:2.2.2 .
+docker build -t sigarov/awg-lan-panel:2.2.3 .
 ```
 
 ## High availability (HA, optional)
@@ -336,7 +336,7 @@ also the source for the Docker Hub repository description.
   `main` and pull requests on Python 3.12 and 3.14.
 - [`Docker image`](.github/workflows/docker-image.yml) builds the `linux/amd64`
   image for pull requests and pushes to `main` without publishing it. Pushing a
-  version tag such as `v2.2.2` publishes the matching image tag to Docker Hub
+  version tag such as `v2.2.3` publishes the matching image tag to Docker Hub
   and updates `latest` for stable versions.
 - The Docker workflow can also be started manually. It builds without pushing
   by default; with `publish=true` and a Docker `tag` it pushes that tag.

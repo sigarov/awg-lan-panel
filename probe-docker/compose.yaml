@@ -7,6 +7,11 @@ x-node: &node
   cap_add:
     - NET_ADMIN
     - NET_RAW
+  # Offline-Probe-Ziel als Hostname statt privater IPv4: Der Cluster-Validator
+  # lehnt private IP-Literale in Probe-URLs ab (öffentliche Unicast nötig) –
+  # ein Hostname mit extra_hosts umgeht das, ohne Internet zu brauchen.
+  extra_hosts:
+    - "health.test:10.88.0.9"
   volumes:
     - ..:/repo:ro
   working_dir: /repo
@@ -44,7 +49,7 @@ services:
       LAN_CIDR: 10.77.0.0/24
       VIP: 10.77.0.100
       AUTO_RETURN: "${AUTO_RETURN:-0}"
-      PROBE_URL: ${PROBE_URL:-http://10.88.0.9:8000/generate_204}
+      PROBE_URL: ${PROBE_URL:-http://health.test:8000/generate_204}
       SWITCH_HOLD_SECONDS: "15"
     command: ["python3", "/repo/probe-docker/container_main.py"]
     networks:
@@ -66,7 +71,7 @@ services:
       LAN_CIDR: 10.77.0.0/24
       VIP: 10.77.0.100
       AUTO_RETURN: "${AUTO_RETURN:-0}"
-      PROBE_URL: ${PROBE_URL:-http://10.88.0.9:8000/generate_204}
+      PROBE_URL: ${PROBE_URL:-http://health.test:8000/generate_204}
       SWITCH_HOLD_SECONDS: "15"
     command: ["python3", "/repo/probe-docker/container_main.py"]
     networks:

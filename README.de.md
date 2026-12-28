@@ -1,5 +1,5 @@
 [![CI](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml)
-# AWG LAN Panel 2.2.2 (Deutsch)
+# AWG LAN Panel 2.2.3 (Deutsch)
 
 [English documentation](README.md) · [Quellcode](https://github.com/sigarov/awg-lan-panel) · [Änderungen](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
 
@@ -36,18 +36,18 @@ Das veröffentlichte Image liegt unter
 **[sigarov/awg-lan-panel](https://hub.docker.com/r/sigarov/awg-lan-panel)**:
 
 ```bash
-docker pull sigarov/awg-lan-panel:2.2.2
+docker pull sigarov/awg-lan-panel:2.2.3
 # oder der aktuelle Stand:
 docker pull sigarov/awg-lan-panel:latest
 ```
 
-Die feste Tag-Version `2.2.2` entspricht dem Inhalt von `latest` zum
-Veröffentlichungszeitpunkt. Die früheren Tags `1.0.0`–`2.2.1` bleiben
+Die feste Tag-Version `2.2.3` entspricht dem Inhalt von `latest` zum
+Veröffentlichungszeitpunkt. Die früheren Tags `1.0.0`–`2.2.2` bleiben
 unverändert erreichbar. Die mitgelieferte `compose.yaml` verwendet das
 Docker-Hub-Image (kein lokaler Build nötig). Wer aus dem Quellcode bauen will:
-`docker build -t sigarov/awg-lan-panel:2.2.2 .`
+`docker build -t sigarov/awg-lan-panel:2.2.3 .`
 
-Aktueller Digest von `2.2.2` und `latest`:
+Aktueller Digest von `2.2.2` (wird nach Veröffentlichung von 2.2.3 ersetzt):
 `sha256:a66692f9c5c8f630186130c980eb4a8f8b6914fa558a6d6b942753d07b72ef9c`.
 
 ## Funktionen
@@ -319,7 +319,7 @@ LAN-Ausnahme, `ip rule` und iptables-Zählerkette wurden geprüft.
   `main` und bei Pull Requests auf Python 3.12 und 3.14 aus.
 - [`Docker image`](.github/workflows/docker-image.yml) baut das
   `linux/amd64`-Image bei Pull Requests und Pushes auf `main`, ohne es zu
-  veröffentlichen. Ein Versions-Tag wie `v2.2.2` veröffentlicht den passenden
+  veröffentlichen. Ein Versions-Tag wie `v2.2.3` veröffentlicht den passenden
   Image-Tag auf Docker Hub und aktualisiert `latest` für stabile Versionen.
 - Der Docker-Workflow kann auch manuell gestartet werden. Standardmäßig baut
   er nur; mit `publish=true` und einem Docker-`tag` veröffentlicht er genau

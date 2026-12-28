@@ -1,6 +1,6 @@
-# Änderungen – AWG LAN Panel 2.2.2
+# Änderungen – AWG LAN Panel 2.2.3
 
-## Unveröffentlicht – Sync-Härtung, Tunnel-Überwachung, Agent-Verfeinerung
+## 2.2.3 – Sync-Härtung, Tunnel-Überwachung, Agent-Verfeinerung
 
 - **`/ha/sync` integritätsgeschützt:** Der Payload trägt die volle
   Cluster-Konfiguration und ist mit einem HMAC über `PANEL_SYNC_SECRET`
@@ -45,7 +45,11 @@
   `PANEL_PORT=18080`, concurrency-Gruppe in `tests.yml`, E2E-Projektname pro
   Lauf überschreibbar, Health-Container mit Readiness-Check, `VIP_TIMEOUT`
   skalierbar, `compose up` im try-Block und explizite `ProbeFailure` statt
-  nacktem `assert` in `run_e2e.py`.
+  nacktem `assert` in `run_e2e.py`. Das offline Probe-Ziel der E2E nutzt
+  jetzt den Hostnamen `health.test` (per `extra_hosts` auf den lokalen
+  Health-Container) statt einer privaten IPv4 – der Cluster-Validator lehnt
+  private IP-Literale in Probe-URLs ab, wodurch die E2E-Container zuvor
+  beim Start terminierten (CI-Lauf 52388241833).
 
 ## 2.2.2 – Userspace-Tunnel, Agent-Härtung, automatischer Panel-Abgleich
 
