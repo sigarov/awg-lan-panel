@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -1023,7 +1024,7 @@ LOGIN_THROTTLE = LoginThrottle(LOGIN_MAX_FAILURES, LOGIN_LOCKOUT_BASE, LOGIN_LOC
 
 @app.before_request
 def guard():
-    if request.endpoint in ("healthz", "login"):
+    if request.endpoint in ("healthz", "login", "ha_sync_receive"):
         return None
     if not current_user():
         if request.method == "GET":
@@ -1794,6 +1795,85 @@ def ha_sync_devices(ips: list[str]) -> None:
             log.exception("HA-Konfiguration konnte nach Datenbankfehler nicht zurückgeschrieben werden")
         raise PanelError(f"HA-Einstellungen konnten nicht gespeichert werden: {exc}") from exc
     log.info("HA-Konfiguration: Geräteliste übernommen, Revision %d", cluster.revision)
+    _ha_push_sync(updated)
+
+
+def _ha_push_sync(settings: ha_panel.HaPanelSettings) -> None:
+    """Teilt der Gegen-Node Geräteliste/Revision mit (best effort, wirft nie).
+
+    Die Gegen-Node prüft Absender-IP und Cluster-ID; ein nicht erreichbarer
+    Peer (z. B. während eines Failovers) ist kein Fehler.
+    """
+    peer_ip = settings.peer.physical_ip
+    if not peer_ip:
+        return
+    payload = json.dumps(
+        {
+            "cluster_id": settings.cluster.cluster_id,
+            "revision": settings.cluster.revision,
+            "devices": list(settings.cluster.devices),
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    url = f"http://{peer_ip}:{PORT}/ha/sync"
+    try:
+        request_obj = urllib.request.Request(
+            url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+        )
+        with urllib.request.urlopen(request_obj, timeout=3.0) as response:
+            if response.status != 200:
+                log.warning("HA-Sync zur Gegen-Node %s fehlgeschlagen (HTTP %s)",
+                            url, response.status)
+    except OSError as exc:
+        log.info("HA-Sync zur Gegen-Node %s nicht möglich (offline?): %s", url, exc)
+
+
+@app.post("/ha/sync")
+def ha_sync_receive():
+    """Empfängt Geräteliste/Revision der Gegen-Node (kein Login, nur Peer-IP + Cluster-ID)."""
+    settings, _settings_error = _ha_stored_settings()
+    if settings is None:
+        return {"ok": False, "error": "HA ist auf dieser Node nicht konfiguriert."}, 404
+    if request.remote_addr != settings.peer.physical_ip:
+        log.warning("HA-Sync von fremder Adresse %s abgelehnt", request.remote_addr)
+        return {"ok": False, "error": "forbidden"}, 403
+    try:
+        data = json.loads(request.get_data(as_text=True) or "")
+    except ValueError:
+        return {"ok": False, "error": "bad_request"}, 400
+    if not isinstance(data, dict) or data.get("cluster_id") != settings.cluster.cluster_id:
+        return {"ok": False, "error": "forbidden"}, 403
+    revision = data.get("revision")
+    devices = data.get("devices")
+    if (
+        isinstance(revision, bool) or not isinstance(revision, int) or revision < 0
+        or not isinstance(devices, list)
+        or not all(isinstance(item, str) for item in devices)
+    ):
+        return {"ok": False, "error": "bad_request"}, 400
+    if revision <= settings.cluster.revision or list(devices) == list(settings.cluster.devices):
+        return {"ok": True, "adopted": False, "revision": settings.cluster.revision}
+    try:
+        validated = [parse_client_ip(item) for item in devices]
+    except ValueError as exc:
+        return {"ok": False, "error": f"Ungültiges Gerät: {exc}"}, 400
+    with STATE_LOCK:
+        current, _ = _ha_stored_settings()
+        if current is None or revision <= current.cluster.revision:
+            return {"ok": True, "adopted": False,
+                    "revision": current.cluster.revision if current else revision}
+        if list(validated) == list(current.cluster.devices):
+            return {"ok": True, "adopted": False, "revision": current.cluster.revision}
+        try:
+            # Übernimmt Geräteliste + Regeln und erhöht die Revision (ha_sync_devices).
+            _replace_clients(read_list(), validated)
+        except (ValueError, PanelError, OSError, sqlite3.Error) as exc:
+            log.exception("HA-Sync: Übernahme der Geräteliste fehlgeschlagen")
+            return {"ok": False, "error": str(exc)}, 400
+        updated, _ = _ha_stored_settings()
+        log.info("HA-Sync: Geräteliste der Gegen-Node übernommen")
+        return {"ok": True, "adopted": True,
+                "revision": updated.cluster.revision if updated else revision}
 
 
 def _ha_action_form(endpoint: str, label: str, *, field: tuple[str, str] | None = None,
@@ -2075,8 +2155,37 @@ def _ha_config_body(values: dict[str, str], stored_revision: int | None,
     out.append(_ha_input("cluster_id", "Cluster-ID (32 Hex)", v("cluster_id"),
                          placeholder="leer = neue ID erzeugen",
                          hint="Leer erzeugt eine neue Cluster-ID; beide Nodes brauchen dieselbe."))
-    out.append(_ha_input("vip", "Virtuelle IP (VIP)", v("vip"), placeholder="192.168.10.200",
-                         hint="Muss im LAN liegen; weder Node- noch Peer-IP noch Geräte-IP."))
+    pool_start = v("vip_pool_start")
+    pool_end = v("vip_pool_end")
+    suggestions: list[str] = []
+    if pool_start and pool_end:
+        try:
+            pool = ha_panel.VipPool.from_dict({"start": pool_start, "end": pool_end})
+            cidr = v("local_lan_cidr") or LAN_CIDR
+            if cidr:
+                suggestions = list(
+                    pool.candidates(
+                        cidr,
+                        excluded=[v("local_physical_ip"), v("peer_physical_ip"), v("vip"), *clients],
+                    )
+                )
+        except ValidationError:
+            suggestions = []
+    out.append(_ha_input(
+        "vip", "Virtuelle IP (VIP)", v("vip"), placeholder="192.168.10.200",
+        hint="Muss im LAN liegen; weder Node- noch Peer-IP noch Geräte-IP.",
+        attrs="list='ha-vip-suggestions'" if suggestions else "",
+    ))
+    if suggestions:
+        out.append("<datalist id='ha-vip-suggestions'>")
+        for candidate in suggestions[:8]:
+            out.append(f"<option value='{_esc(candidate)}'></option>")
+        out.append("</datalist>")
+    out.append(_ha_input("vip_pool_start", "VIP-Pool von (optional, für Vorschläge)",
+                         pool_start, placeholder="192.168.10.201"))
+    out.append(_ha_input("vip_pool_end", "VIP-Pool bis (optional, für Vorschläge)",
+                         pool_end, placeholder="192.168.10.210",
+                         hint="Begrenzt den Bereich der VIP-Vorschläge; leer = keine Vorschläge."))
     out.append(_ha_input("vrid", "VRID (1–255)", v("vrid"), kind="number",
                          attrs="min='1' max='255' step='1' required"))
     out.append(
@@ -2245,6 +2354,8 @@ def ha_config_save():
                 error=f"HA-Einstellungen konnten nicht in der Datenbank gespeichert werden: {exc}",
                 status_code=500,
             )
+        if changed:
+            _ha_push_sync(new_settings)
     if changed:
         flash(f"HA-Konfiguration gespeichert (Revision {new_settings.cluster.revision}).")
     else:
@@ -2361,6 +2472,7 @@ def ha_import():
                 log.error("HA-Dateien konnten nach Fehler nicht vollständig zurückgeschrieben werden")
             log.exception("Peer-Paket konnte nicht gespeichert werden")
             return render_error(f"Peer-Paket konnte nicht gespeichert werden: {exc}")
+        _ha_push_sync(imported)
     flash(f"Peer-Paket übernommen (Revision {imported.cluster.revision}).")
     if list(imported.cluster.devices) != read_list():
         flash("Achtung: Die Geräteliste dieses Panels weicht von cluster.devices ab. Beim "

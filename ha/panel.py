@@ -29,6 +29,7 @@ from .model import (
     NodeConfig,
     ProbeTarget,
     ValidationError,
+    VipPool,
     new_cluster_id,
     new_node_id,
     validate_pair,
@@ -61,17 +62,23 @@ class HaPanelSettings:
     local: NodeConfig
     peer: NodeConfig
     cluster: ClusterConfig
+    vip_pool: VipPool | None = None
 
     def __post_init__(self) -> None:
         validate_pair(self.local, self.peer, self.cluster)
+        if self.vip_pool is not None and not isinstance(self.vip_pool, VipPool):
+            raise ValidationError("vip_pool muss ein VipPool sein.")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "schema_version": SETTINGS_SCHEMA,
             "local": self.local.to_dict(),
             "peer": self.peer.to_dict(),
             "cluster": self.cluster.to_dict(),
         }
+        if self.vip_pool is not None:
+            result["vip_pool"] = self.vip_pool.to_dict()
+        return result
 
     def to_json(self) -> str:
         return _json_text(self.to_dict())
@@ -86,7 +93,7 @@ class HaPanelSettings:
             raise ValidationError(
                 "HA-Einstellungen: fehlende Felder: " + ", ".join(sorted(missing))
             )
-        unknown = present - {"schema_version", "local", "peer", "cluster"}
+        unknown = present - {"schema_version", "local", "peer", "cluster", "vip_pool"}
         if unknown:
             raise ValidationError(
                 "HA-Einstellungen: unbekannte Felder: " + ", ".join(sorted(unknown))
@@ -97,7 +104,12 @@ class HaPanelSettings:
         local = NodeConfig.from_dict(raw["local"])
         peer = NodeConfig.from_dict(raw["peer"])
         cluster = ClusterConfig.from_dict(raw["cluster"])
-        return cls(local=local, peer=peer, cluster=cluster)
+        pool_raw = raw.get("vip_pool")
+        try:
+            vip_pool = VipPool.from_dict(pool_raw) if pool_raw is not None else None
+        except ValidationError as exc:
+            raise ValidationError(f"HA-Einstellungen, vip_pool: {exc}") from None
+        return cls(local=local, peer=peer, cluster=cluster, vip_pool=vip_pool)
 
     @classmethod
     def from_json(cls, text: str | bytes) -> "HaPanelSettings":
@@ -158,11 +170,18 @@ def _cluster_values(cluster: ClusterConfig) -> dict[str, str]:
     }
 
 
+def _vip_pool_values(pool: VipPool | None) -> dict[str, str]:
+    if pool is None:
+        return {"vip_pool_start": "", "vip_pool_end": ""}
+    return {"vip_pool_start": pool.start, "vip_pool_end": pool.end}
+
+
 def form_values(settings: HaPanelSettings) -> dict[str, str]:
     """Formularwerte für gespeicherte Einstellungen."""
     values = _node_values("local", settings.local)
     values.update(_cluster_values(settings.cluster))
     values.update(_node_values("peer", settings.peer))
+    values.update(_vip_pool_values(settings.vip_pool))
     return values
 
 
@@ -186,6 +205,7 @@ def form_values_from_files(node: NodeConfig, cluster: ClusterConfig) -> dict[str
             "peer_lan_cidr": node.lan_cidr,
         }
     )
+    values.update(_vip_pool_values(None))
     return values
 
 
@@ -216,6 +236,8 @@ def default_form_values(
         "cluster_id": "",
         "vip": "",
         "vrid": "51",
+        "vip_pool_start": "",
+        "vip_pool_end": "",
         "probe_targets": probe_url,
         "probe_interval": "1.0",
         "probe_timeout": "1.5",
@@ -358,7 +380,19 @@ def form_to_settings(
         validate_pair(local, peer, cluster)
     except ValidationError as exc:
         raise ValidationError(f"Paarung: {exc}") from None
-    return HaPanelSettings(local=local, peer=peer, cluster=cluster)
+
+    pool_start = _text(form, "vip_pool_start")
+    pool_end = _text(form, "vip_pool_end")
+    if pool_start or pool_end:
+        if not pool_start or not pool_end:
+            raise ValidationError("vip_pool: start und end müssen beide gesetzt sein.")
+        try:
+            vip_pool = VipPool.from_dict({"start": pool_start, "end": pool_end})
+        except ValidationError as exc:
+            raise ValidationError(f"vip_pool: {exc}") from None
+    else:
+        vip_pool = None
+    return HaPanelSettings(local=local, peer=peer, cluster=cluster, vip_pool=vip_pool)
 
 
 # --------------------------------------------------------------------------
