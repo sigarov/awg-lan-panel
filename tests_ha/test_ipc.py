@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 import threading
 
 import pytest
@@ -232,3 +233,14 @@ def test_unavailable_unix_sockets_raise_clear_error(tmp_path):
         server.start_listening()
     with pytest.raises(IpcClientError):
         call(tmp_path / "agent.sock", "status")
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix-Sockets nur mit AF_UNIX")
+def test_start_listening_creates_socket_directory_0700(tmp_path):
+    nested = tmp_path / "tief" / "versteckt"
+    server = IpcServer(nested / "agent.sock", lambda command, args: {"ok": True})
+    server.start_listening()
+    try:
+        assert stat.S_IMODE(nested.stat().st_mode) == 0o700
+    finally:
+        server.stop()

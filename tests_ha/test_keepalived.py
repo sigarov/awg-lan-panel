@@ -369,6 +369,7 @@ def test_installer_applies_tests_and_reloads_once(tmp_path):
     assert config_path.read_text(encoding="utf-8") == text
     assert installer.applied_digest() == hashlib.sha256(text.encode()).hexdigest()
     assert not installer.candidate_path().exists()
+    assert not installer.backup_path().exists()
     assert installer.apply(text) is False
     assert len(fake.calls) == 2
     assert installer.apply(text + "# neu\n") is True
@@ -389,18 +390,32 @@ def test_installer_keeps_old_config_when_test_fails(tmp_path):
     assert not installer.candidate_path().exists()
 
 
-def test_installer_does_not_mark_digest_on_reload_failure(tmp_path):
+def test_installer_restores_previous_config_on_reload_failure(tmp_path):
     config_path = tmp_path / "keepalived.conf"
     config_path.write_text("alt\n", encoding="utf-8")
     fake = FakeCommands(reload_rc=1)
     installer = KeepalivedInstaller(config_path, tmp_path / "applied", runner=fake)
     with pytest.raises(KeepalivedError):
         installer.apply("neu\n")
-    assert config_path.read_text(encoding="utf-8") == "neu\n"
+    # Die vorherige, live validierte Datei ist wiederhergestellt – ein Reboot
+    # in diesem Fenster lädt nie die ungeprüfte neue Datei.
+    assert config_path.read_text(encoding="utf-8") == "alt\n"
     assert installer.applied_digest() is None
+    assert not installer.backup_path().exists()
     fake.reload_rc = 0
     assert installer.apply("neu\n") is True
     assert installer.applied_digest() is not None
+    assert config_path.read_text(encoding="utf-8") == "neu\n"
+
+
+def test_installer_removes_new_config_on_reload_failure_without_previous(tmp_path):
+    config_path = tmp_path / "keepalived.conf"
+    fake = FakeCommands(reload_rc=1)
+    installer = KeepalivedInstaller(config_path, tmp_path / "applied", runner=fake)
+    with pytest.raises(KeepalivedError):
+        installer.apply("neu\n")
+    assert not config_path.exists()
+    assert installer.applied_digest() is None
 
 
 def test_installer_rejects_empty_config(tmp_path):
@@ -409,19 +424,21 @@ def test_installer_rejects_empty_config(tmp_path):
         installer.apply("")
 
 
-def test_installer_ensure_running_reloads_unchanged_config(tmp_path):
+def test_installer_ensure_running_tests_config_then_reloads(tmp_path):
     fake = FakeCommands()
     installer = KeepalivedInstaller(tmp_path / "keepalived.conf", tmp_path / "applied", runner=fake)
     assert installer.apply("gleich\n") is True
     assert len(fake.calls) == 2
-    # gleicher Digest, aber Dienst soll (wieder) gestartet werden
+    # gleicher Digest, aber Dienst soll (wieder) gestartet werden – die
+    # unveränderte Datei wird vorher erneut getestet.
     assert installer.apply("gleich\n", ensure_running=True) is False
-    assert len(fake.calls) == 3
-    assert fake.calls[-1] == ["systemctl", "reload-or-restart", "keepalived"]
+    assert len(fake.calls) == 4
+    assert fake.calls[2][:2] == ["keepalived", "--config-test"]
+    assert fake.calls[2][2] == f"--use-file={installer.config_path}"
+    assert fake.calls[3] == ["systemctl", "reload-or-restart", "keepalived"]
     # ohne ensure_running bleibt der gleiche Digest folgenlos
     assert installer.apply("gleich\n") is False
-    assert len(fake.calls) == 3
-    fake.reload_rc = 1
+    assert len(fake.calls) == 4
+    fake.test_rc = 1
     with pytest.raises(KeepalivedError):
         installer.apply("gleich\n", ensure_running=True)
-    assert fake.reload_rc == 1

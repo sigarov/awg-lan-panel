@@ -286,6 +286,20 @@ class Agent:
         self._retry_at["routing"] = 0.0
         return True
 
+    def _sync_state_safely(self, now: float, *, save: bool) -> None:
+        """Track-Dateien (und ggf. Zustand) schreiben, ohne den Agenten zu beenden.
+
+        Ein volles tmpfs (``/run``) oder ein anderer Schreibfehler darf den
+        Tick nicht abstürzen lassen – sonst folgt ein Crash-Loop und die Node
+        bleibt dauerhaft in FAULT. Der nächste Tick versucht es erneut.
+        """
+        try:
+            self._sync_tracks(now)
+            if save:
+                self._save()
+        except Exception as exc:
+            log.warning("Zustand/Track-Dateien nicht geschrieben: %s", _short(str(exc)))
+
     # ------------------------------------------------------------------
     # Lebenszyklus
 
@@ -308,8 +322,8 @@ class Agent:
 
     def tick(self, now: float | None = None) -> bool:
         """Ein Wartungsdurchlauf: Rollen-Ereignisse, Ablauf, Konfig-Watch, Tracks."""
+        now = self._now() if now is None else now
         with self._lock:
-            now = self._now() if now is None else now
             dirty = False
 
             events, new_offset = read_role_events(
@@ -347,20 +361,27 @@ class Agent:
                 if node != self.node or cluster != self.cluster:
                     dirty = self._switch_config(node, cluster, now) or dirty
 
-            if (
+            retry_keepalived = (
                 self.last_errors["keepalived"] is not None
                 and self._monotonic() >= self._retry_at["keepalived"]
-            ):
-                self._try_keepalived()
-            if (
+            )
+            retry_routing = (
                 self.last_errors["routing"] is not None
                 and self._monotonic() >= self._retry_at["routing"]
-            ):
-                self._try_routing()
+            )
 
-            self._sync_tracks(now)
-            if dirty:
-                self._save()
+        # Unterprozesse (systemctl, keepalived --config-test, ip) laufen
+        # außerhalb des Locks, damit sie Probe-Thread und Kommando-API nicht
+        # blockieren. _try_* verändern nur Fehler-/Retry-Felder; Konfig und
+        # Zustand bleiben unberührt. (Beim seltenen Konfigurationswechsel
+        # laufen die Aufrufe weiterhin in _switch_config unter dem Lock.)
+        if retry_keepalived:
+            self._try_keepalived()
+        if retry_routing:
+            self._try_routing()
+
+        with self._lock:
+            self._sync_state_safely(now, save=dirty)
             return dirty
 
     def _switch_config(self, node: NodeConfig, cluster: ClusterConfig, now: float) -> bool:
@@ -374,10 +395,9 @@ class Agent:
         self.cluster = cluster
         self.last_errors["config"] = None
         log.info("HA-Konfiguration übernommen: Revision %s", cluster.revision)
-        self._sync_tracks(now)
+        self._sync_state_safely(now, save=True)
         self._try_keepalived()
         self._try_routing()
-        self._save()
         return True
 
     def record_probe_round(self, probe_round: ProbeRound) -> HealthState:
@@ -393,8 +413,7 @@ class Agent:
                 fall=self.cluster.probe_fall,
                 now=probe_round.finished_at,
             )
-            self._sync_tracks(probe_round.finished_at)
-            self._save()
+            self._sync_state_safely(probe_round.finished_at, save=True)
             if state is not previous:
                 log.info("Healthcheck-Zustand: %s -> %s", previous.value, state.value)
             return state
@@ -473,8 +492,7 @@ class Agent:
                 raise IpcError("unknown_command", f"Unbekannter Befehl: {command}")
 
             # Zustandsändernde Befehle: Tracks sofort nachziehen und sichern.
-            self._sync_tracks(now)
-            self._save()
+            self._sync_state_safely(now, save=True)
             return self.status(now)
 
     # ------------------------------------------------------------------
@@ -546,7 +564,15 @@ class Agent:
             while not self._stop.is_set():
                 self.tick()
                 if server.error is not None:
-                    log.error("Kommando-API beendet: %s", server.error)
+                    # Ohne Kommando-API ist die Node nicht mehr steuerbar.
+                    # Der Agent beendet sich; systemd (Restart=on-failure)
+                    # startet ihn mit frischem Server neu.
+                    log.error(
+                        "Kommando-API beendet: %s – Agent wird beendet, "
+                        "systemd startet ihn neu.",
+                        server.error,
+                    )
+                    raise RuntimeError(f"Kommando-API beendet: {server.error}")
                 self._stop.wait(TICK_SECONDS)
         finally:
             self._shutdown()

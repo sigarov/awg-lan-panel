@@ -350,9 +350,12 @@ def test_create_agent_persists_admin_and_roles_but_resets_health(
     assert restarted.state.health.state is HealthState.UNKNOWN
     assert restarted.state.last_probe is None
     restarted.prepare(now=2_000.0)
-    # Gleicher Konfig-Digest, aber der Dienst wird beim Start neu geladen/gestartet.
+    # Gleicher Konfig-Digest, aber der Dienst wird beim Start neu geladen/
+    # gestartet – die unveränderte Datei wird vorher erneut geprüft.
     assert ["systemctl", "reload-or-restart", "keepalived"] in runner2.calls
-    assert _keepalived_tests(runner2) == []
+    assert _keepalived_tests(runner2) == [
+        ["keepalived", "--config-test", f"--use-file={host.paths.keepalived_config}"]
+    ]
     assert (runtime / "health.track").read_text(encoding="ascii") == "1\n"
     assert (runtime / "hold.track").read_text(encoding="ascii") == "0\n"
     assert (runtime / "inhibit.track").read_text(encoding="ascii") == "0\n"
@@ -449,6 +452,58 @@ def test_routing_failure_is_reported_and_retried(tmp_path, make_node_obj, make_c
     agent.tick(now=1_002.0)
     assert agent.last_errors["routing"] is None
     assert len(_rules_added(runner)) == 1
+
+
+def test_tick_survives_track_write_failure(tmp_path, make_node_obj, make_cluster_obj, monkeypatch):
+    host = make_host(tmp_path, node=make_node_obj, cluster=make_cluster_obj)
+    agent = host.agent
+    agent.prepare(now=1_000.0)
+
+    def boom(_values):
+        raise OSError("tmpfs voll")
+
+    monkeypatch.setattr(host.tracks, "write", boom)
+    # Kein Absturz, kein Crash-Loop: Der Tick läuft weiter.
+    assert agent.tick(now=1_001.0) is False
+    assert agent.last_errors["config"] is None
+
+
+def test_tick_survives_state_save_failure(tmp_path, make_node_obj, make_cluster_obj, monkeypatch):
+    host = make_host(tmp_path, node=make_node_obj, cluster=make_cluster_obj)
+    agent = host.agent
+    agent.prepare(now=1_000.0)
+
+    def boom():
+        raise OSError("Datenträger voll")
+
+    monkeypatch.setattr(agent, "_save", boom)
+    # Ein Rollen-Ereignis macht den Tick dirty und erzwingt das Speichern.
+    append_role_event(host.runtime, RoleEvent(at=1_001.0, role=VrrpRole.MASTER))
+    assert agent.tick(now=1_001.0) is True  # Ereignis übernommen, kein Absturz
+    assert agent.state.observed_role is VrrpRole.MASTER
+
+
+def test_serve_exits_when_ipc_server_dies(tmp_path, make_node_obj, make_cluster_obj, monkeypatch):
+    host = make_host(tmp_path, node=make_node_obj, cluster=make_cluster_obj)
+    agent = host.agent
+    agent._prepared = True
+
+    class FakeServer:
+        error = RuntimeError("kaputt")
+
+        def start_listening(self):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self, timeout=2.0):
+            pass
+
+    monkeypatch.setattr("ha.agent.IpcServer", lambda *a, **kw: FakeServer())
+    # systemd (Restart=on-failure) startet den Agenten mit frischem Server neu.
+    with pytest.raises(RuntimeError, match="Kommando-API beendet"):
+        agent.serve()
 
 
 def test_dispatch_request_roundtrip_through_agent(tmp_path, make_node_obj, make_cluster_obj):

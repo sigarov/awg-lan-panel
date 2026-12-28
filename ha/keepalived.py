@@ -287,6 +287,9 @@ class KeepalivedInstaller:
     def candidate_path(self) -> Path:
         return self.config_path.with_name(self.config_path.name + ".awg-ha-candidate")
 
+    def backup_path(self) -> Path:
+        return self.config_path.with_name(self.config_path.name + ".awg-ha-backup")
+
     def apply(self, config_text: str, *, ensure_running: bool = False) -> bool:
         """Wendet die Konfiguration an; ``True`` bedeutet: ersetzt und neu geladen.
 
@@ -294,12 +297,23 @@ class KeepalivedInstaller:
         (``systemctl reload-or-restart`` startet einen inaktiven Dienst). Das
         braucht der Agent beim eigenen Start, damit Keepalived nach einem
         Host-Neustart nicht von einem separat aktivierten Dienst abhängt.
+        Scheitert das Neuladen nach einem Ersetzen, wird die vorherige, live
+        validierte Konfiguration wiederhergestellt – ein Reboot in diesem
+        Fenster darf nie eine ungeprüfte Datei laden.
         """
         if not isinstance(config_text, str) or not config_text:
             raise ValueError("Keepalived-Konfiguration ist leer.")
         digest = hashlib.sha256(config_text.encode("utf-8")).hexdigest()
         if self.applied_digest() == digest and self.config_path.exists():
             if ensure_running:
+                # Auch die unveränderte Datei vor dem (Neu-)Start testen.
+                tested = self.runner(
+                    [self.keepalived_bin, "--config-test", f"--use-file={self.config_path}"]
+                )
+                if tested.returncode != 0:
+                    raise KeepalivedError(
+                        "keepalived --config-test lehnt die Konfiguration ab: " + detail(tested)
+                    )
                 reloaded = self.runner(list(self.reload_command))
                 if reloaded.returncode != 0:
                     raise KeepalivedError(
@@ -308,6 +322,7 @@ class KeepalivedInstaller:
             return False
 
         candidate = self.candidate_path()
+        backup = self.backup_path()
         atomic_write_text(candidate, config_text, mode=0o644)
         try:
             tested = self.runner(
@@ -317,13 +332,37 @@ class KeepalivedInstaller:
                 raise KeepalivedError(
                     "keepalived --config-test lehnt die Konfiguration ab: " + detail(tested)
                 )
-            os.replace(candidate, self.config_path)
+            try:
+                os.replace(self.config_path, backup)
+            except FileNotFoundError:
+                pass
+            try:
+                os.replace(candidate, self.config_path)
+            except BaseException:
+                # Die alte Datei zurücklegen, falls das Ersetzen scheitert.
+                try:
+                    os.replace(backup, self.config_path)
+                except (FileNotFoundError, OSError):
+                    pass
+                raise
             reloaded = self.runner(list(self.reload_command))
             if reloaded.returncode != 0:
+                try:
+                    os.replace(backup, self.config_path)
+                except FileNotFoundError:
+                    # Es gab keine vorherige Datei; die ungeprüfte entfernen.
+                    try:
+                        self.config_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 raise KeepalivedError(
                     "Keepalived konnte nicht neu geladen werden: " + detail(reloaded)
                 )
             atomic_write_text(self.applied_path, digest + "\n", mode=0o600)
+            try:
+                backup.unlink(missing_ok=True)
+            except OSError:
+                pass
             return True
         finally:
             try:

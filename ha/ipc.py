@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .common import strict_object
+from .fileutil import ensure_directory
 
 try:
     import fcntl
@@ -243,7 +244,9 @@ class IpcServer(threading.Thread):
         if not hasattr(socket, "AF_UNIX"):
             raise RuntimeError("Unix-Domain-Sockets sind auf dieser Plattform nicht verfügbar.")
         path = self.socket_path
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # 0700 garantiert der Docstring-Vertrag auch ohne die
+        # RuntimeDirectoryMode-Angabe der systemd-Unit.
+        ensure_directory(path.parent, 0o700)
         lock_fd = self._acquire_instance_lock(path)
         try:
             try:
