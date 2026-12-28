@@ -241,8 +241,11 @@ Validation status:
 - The `auto_return=false` hold behavior in a real two-node pair, packet-loss
   and timing tests in a real two-node pair remain open.
 - Changes to the device list or the HA configuration are pushed to the peer
-  panel automatically via `POST /ha/sync` (source IP and cluster ID are
-  verified; only a newer revision is adopted). Manual peer-bundle import
+  panel automatically via `POST /ha/sync`. The payload is signed with an HMAC
+  over `PANEL_SYNC_SECRET` (fallback `PANEL_SECRET`); both nodes need the same
+  value and the same `PANEL_PORT`. Only a strictly greater (revision, device
+  list) pair is adopted, so simultaneous changes cannot ping-pong. Without a
+  shared secret, sync stays off (fail-closed). Manual peer-bundle import
   remains available as a fallback.
 - The `auto_return=false` hold behavior in a real two-node pair, packet-loss
   and timing tests in a real two-node pair remain open.
@@ -270,6 +273,7 @@ The optional `.env` file can override the defaults used by `compose.yaml`.
 | `PANEL_LOGIN_LOCKOUT` | `30` | Initial lockout in seconds; doubles with each further failed attempt |
 | `PANEL_LOGIN_LOCKOUT_MAX` | `900` | Upper bound for the login lockout in seconds |
 | `PANEL_SECRET` | empty | Session signing key; set a fixed value (empty = random per start, invalidating sessions) |
+| `PANEL_SYNC_SECRET` | `PANEL_SECRET` | Shared secret of both HA nodes for the automatic panel sync (HMAC). Set the same value on both nodes; empty disables sync (fail-closed) |
 | `PANEL_COOKIE_SECURE` | `0` | Set `1` when served only via HTTPS |
 | `LOG_LEVEL` | `INFO` | Log verbosity |
 | `AWG_LIST` | `/config/clients.list` | Device list file inside the container |

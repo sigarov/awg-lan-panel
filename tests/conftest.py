@@ -80,7 +80,13 @@ def panel(tmp_path, monkeypatch):
     module._speed_prev.clear()
     module._speed_state.clear()
     module._HOSTNAME_CACHE.clear()
+    module._SYNC_RATE.clear()
+    monkeypatch.setattr(module, "_TUNNEL_SEEN_UP", False)
+    monkeypatch.setattr(module, "_last_reconnect_attempt", 0.0)
     monkeypatch.setattr(module, "_speed_last_poll", 0.0)
+    # Gemeinsames Sync-Secret der Tests (produktiv PANEL_SYNC_SECRET oder
+    # Fallback PANEL_SECRET; beide Nodes brauchen denselben Wert).
+    monkeypatch.setenv("PANEL_SYNC_SECRET", "test-sync-secret")
     module.app.config.update(TESTING=True)
     module.init_db()
     return module

@@ -104,8 +104,11 @@ mit echtem AmneziaWG-Tunnel** abgenommen (Keepalived 2.3.4, systemd-Unit, echter
 - Die Geräteliste (`cluster.devices`) wird aus der Panel-Geräteliste
   abgeleitet; `/add`/`/del` erhöhen die Revision und schreiben `cluster.json`
   neu. Der Agent übernimmt sie im nächsten Tick. Beide Panels müssen dieselbe
-  Geräte-Liste haben – ein automatischer Abgleich zwischen zwei Panels fehlt
-  noch.
+  Geräteliste haben. Der automatische Abgleich läuft über `POST /ha/sync`
+  (HMAC-signiert mit `PANEL_SYNC_SECRET`, Fallback `PANEL_SECRET`): auf
+  beiden Nodes denselben Wert und denselben `PANEL_PORT` setzen; ohne Secret
+  bleibt der Abgleich aus (fail-closed). Nur strikt größere
+  (Revision, Geräteliste)-Stände werden übernommen.
 
 ## Was der Agent tut
 

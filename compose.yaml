@@ -33,6 +33,11 @@ services:
       # Zugriffsschutz gilt für das lokale LAN; Anmeldung: admin/admin.
       # FESTEN Wert setzen, sonst werden Sessions bei jedem Containerstart ungültig.
       PANEL_SECRET: ${PANEL_SECRET:-}
+      # Gemeinsames Geheimnis beider HA-Nodes für den automatischen Panel-
+      # Abgleich (HMAC). Standard: PANEL_SECRET; beide Nodes müssen denselben
+      # Wert haben, sonst bleibt der Abgleich aus (fail-closed). Ohne Wert
+      # wird nicht synchronisiert.
+      PANEL_SYNC_SECRET: ${PANEL_SYNC_SECRET:-}
       PANEL_COOKIE_SECURE: ${PANEL_COOKIE_SECURE:-0}
       PANEL_ALLOWED_NET: ${PANEL_ALLOWED_NET:-}
       LAN_CIDR: ${LAN_CIDR:-192.168.10.0/24}

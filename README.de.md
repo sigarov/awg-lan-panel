@@ -208,8 +208,12 @@ Stand der Abnahme:
   Paketverlust-/Timing-Tests im realen Zwei-Node-Betrieb bleiben offen.
 - Ein automatischer Abgleich der Geräteliste/Revision zwischen zwei Panels
   erfolgt jetzt über `POST /ha/sync`: Änderungen werden der Gegen-Node
-  mitgeteilt (Absender-IP und Cluster-ID geprüft, nur neuere Revisionen
-  werden übernommen); das manuelle Peer-Paket bleibt als Fallback.
+  mitgeteilt. Der Payload ist mit einem HMAC über `PANEL_SYNC_SECRET`
+  (Fallback `PANEL_SECRET`) signiert – beide Nodes brauchen denselben Wert
+  und denselben `PANEL_PORT`; nur (Revision, Geräteliste)-Stände, die strikt
+  größer sind als der eigene, werden übernommen (kein Ping-Pong bei
+  gleichzeitigen Änderungen). Das manuelle Peer-Paket bleibt als Fallback.
+  Ohne Secret wird nicht synchronisiert (fail-closed).
 - HA ist nur für IPv4 vorgesehen, der Agent läuft als root und verwaltet die
   komplette Keepalived-Konfigurationsdatei.
 
@@ -236,6 +240,7 @@ Die mitgelieferte `.env.example` dokumentiert die wichtigsten Werte; eine
 | `PANEL_LOGIN_LOCKOUT` | `30` | Erste Sperrzeit in Sekunden; verdoppelt sich je weiterem Fehlversuch |
 | `PANEL_LOGIN_LOCKOUT_MAX` | `900` | Obergrenze der Login-Sperre in Sekunden |
 | `PANEL_SECRET` | leer | Session-Schlüssel; fester Wert empfohlen (leer = zufällig je Start, Sessions werden dann ungültig) |
+| `PANEL_SYNC_SECRET` | `PANEL_SECRET` | Gemeinsames Geheimnis beider HA-Nodes für den automatischen Panel-Abgleich (HMAC). Auf beiden Nodes denselben Wert setzen; leer = kein Abgleich (fail-closed) |
 | `PANEL_COOKIE_SECURE` | `0` | `1` hinter HTTPS-Proxy |
 | `LOG_LEVEL` | `INFO` | Logstufe |
 | `AWG_LIST` | `/config/clients.list` | Geräteliste im Container |
@@ -269,7 +274,11 @@ Die Daten liegen in `/config` (Bind-Mount `./config`). Die alten Variablen
 - „Reparieren“ setzt Verbindungsdaten des Geräts zurück und wendet die Regeln
   neu an. Zusätzlich prüft das Panel bei jeder Zählerprobe (alle 30 s)
   `ip_forward`, NAT-Regeln, `ip rule`s, Tabellenrouten und die Zählerkette und
-  wendet die Regeln bei Bedarf automatisch neu an.
+  wendet die Regeln bei Bedarf automatisch neu an. Fällt der Tunnel weg
+  (Interface verschwindet), versucht das Panel höchstens einmal pro Minute,
+  ihn neu aufzubauen; `/healthz` meldet 503, sobald ein zuvor erfolgreich
+  aufgebauter Tunnel verloren geht – der Docker-Healthcheck startet den
+  Container dann neu.
 
 ## Sicherheit
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import os
 import shutil
+import sqlite3
 import sys
 import threading
 import time
@@ -121,6 +122,8 @@ def test_conf_accepts_valid_endpoint_ports(panel, endpoint):
     "host.example:65536",
     "host.example:99999",
     "192.168.10.97",
+    "a:b:1:2",
+    "[2001:db8::1]51820",
 ])
 def test_conf_rejects_invalid_endpoint_ports(panel, endpoint):
     with pytest.raises(ValueError, match="Endpoint"):
@@ -266,6 +269,20 @@ def test_panel_port_from_env_rejects_invalid_values(panel, raw):
         panel._port_from_env(raw)
 
 
+def test_login_throttle_edge_cases(panel):
+    # max_failures=1 sperrt nach dem ersten Fehlversuch ...
+    throttle = panel.LoginThrottle(1, 30.0, 900.0)
+    throttle.failure("k")
+    assert throttle.retry_after("k") > 0
+    # ... außer die Sperrzeit ist 0 (bewusst deaktiviert).
+    off = panel.LoginThrottle(1, 0.0, 0.0)
+    off.failure("k")
+    assert off.retry_after("k") == 0.0
+    # Erfolg löscht den Eintrag.
+    throttle.success("k")
+    assert throttle.retry_after("k") == 0.0
+
+
 def test_login_works_and_settings_reachable(admin_client, panel):
     response = admin_client.get("/settings")
     assert response.status_code == 200
@@ -361,6 +378,57 @@ def test_hostname_uses_cache_and_bounds_slow_lookups(panel, monkeypatch):
         assert calls.count("192.168.10.21") == 1
     finally:
         release.set()
+
+
+def test_hostnames_resolves_all_ips_in_parallel(panel, monkeypatch):
+    seen = []
+
+    def fake_hostname(ip):
+        seen.append(ip)
+        return ip + ".fritz.box"
+
+    monkeypatch.setattr(panel, "hostname", fake_hostname)
+    result = panel.hostnames(["192.168.10.1", "192.168.10.2", "192.168.10.3"])
+    assert result == {
+        "192.168.10.1": "192.168.10.1.fritz.box",
+        "192.168.10.2": "192.168.10.2.fritz.box",
+        "192.168.10.3": "192.168.10.3.fritz.box",
+    }
+    assert sorted(seen) == ["192.168.10.1", "192.168.10.2", "192.168.10.3"]
+    assert panel.hostnames([]) == {}
+
+
+def test_healthz_reports_lost_tunnel_after_first_success(client, panel, monkeypatch):
+    assert client.get("/healthz").status_code == 200
+    panel.TUNNEL_CONF.write_text("[Interface]\n", encoding="utf-8")
+    monkeypatch.setattr(panel, "_interface_exists", lambda: False)
+    # Vor dem ersten erfolgreichen Aufbau: kein 503 (keine Restart-Schleife).
+    assert client.get("/healthz").status_code == 200
+    monkeypatch.setattr(panel, "_TUNNEL_SEEN_UP", True)
+    response = client.get("/healthz")
+    assert response.status_code == 503
+    assert b"tunnel down" in response.data
+
+
+def test_bind_addr_env_rejects_invalid_values(panel):
+    assert panel._bind_from_env(None) == "0.0.0.0"
+    assert panel._bind_from_env("192.168.10.97") == "192.168.10.97"
+    for bad in ("a b", "evil\thost", '"quoted"'):
+        with pytest.raises(ValueError, match="PANEL_BIND_ADDR"):
+            panel._bind_from_env(bad)
+
+
+def test_add_surfaces_database_errors_as_flash(admin_client, panel, monkeypatch):
+    def broken(old, new):
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(panel, "_replace_clients", broken)
+    response = admin_client.post(
+        "/add", data={"ip": "192.168.10.50", "csrf_token": csrf(admin_client)},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "konnte nicht hinzugefügt werden" in response.get_data(as_text=True)
 
 
 # ----------------------------------------------------------------- commands

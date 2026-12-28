@@ -1,5 +1,52 @@
 # Änderungen – AWG LAN Panel 2.2.2
 
+## Unveröffentlicht – Sync-Härtung, Tunnel-Überwachung, Agent-Verfeinerung
+
+- **`/ha/sync` integritätsgeschützt:** Der Payload trägt die volle
+  Cluster-Konfiguration und ist mit einem HMAC über `PANEL_SYNC_SECRET`
+  (Fallback `PANEL_SECRET`) signiert; Zeitstempelfenster (60 s) und
+  Anfrage-Drossel pro Absender-IP begrenzen Replay/DoS. Ohne gemeinsames
+  Secret wird nicht synchronisiert (fail-closed); die Absender-IP ist keine
+  Identität mehr (funktioniert auch hinter Docker-Port-Mappings). Übernommen
+  wird nur ein strikt größerer Stand (Revision, Geräteliste) – gleichzeitige
+  Änderungen auf beiden Nodes können sich nicht mehr gegenseitig blockieren,
+  und gleiche Gerätelisten mit höherer Revision werden nachgezogen (keine
+  dauerhafte „nicht synchron“-Drift). Node-/Peer-/VIP-/Netz-/
+  Broadcast-Adressen und Duplikate werden vor jeder Regeländerung abgelehnt
+  (Längengrenze 1024).
+- **Tunnel-Überwachung:** Der Sampler baut einen verlorenen Tunnel höchstens
+  einmal pro Minute automatisch neu auf; `/healthz` antwortet mit 503, sobald
+  ein zuvor erfolgreich aufgebauter Tunnel fehlt (Docker-Healthcheck startet
+  den Container neu, ohne Start-Restart-Schleife beim ersten Aufbau).
+- **Agent:** Keepalived-`apply()`-Aufrufe (Tick-Retry und Kommando-API)
+  laufen über ein eigenes Installer-Lock mit konsistentem Konfig-Schnappschuss
+  und – auch bei Konfigurationswechsel – außerhalb des Haupt-Locks; Probe und
+  IPC bleiben während `systemctl`/`config-test` bedienbar. Health wird bei
+  einer neuen Cluster-Revision nur noch bei probe-relevanten Änderungen
+  zurückgesetzt (reine Geräteliste-/VIP-Änderungen geben die VIP nicht mehr
+  ohne Ausfallgrund ab). Der Konfig-Watch bezieht die Inode ein
+  (Backup-Restore mit gleicher mtime+Größe wird erkannt);
+  `state.json` wird bei Probe-Runden höchstens alle 5 s geschrieben.
+- **Panel:** Geräte-Validierung lehnt Netzwerk-/Broadcast-Adressen auch ohne
+  `PANEL_ALLOWED_NET` und Node-/Peer-/VIP-Adressen immer ab (kein Lockout
+  durch den eigenen Host als Gerät). Die Client-Konfigurationsseite zeigt im
+  HA-Betrieb die VIP als Gateway. Reverse-DNS läuft für alle Geräte parallel;
+  `panel.db`/WAL/SHM werden 0600 angelegt; `add`/`del` fangen Datenbankfehler
+  als Meldung ab; `PANEL_BIND_ADDR` wird validiert; Endpoint-Hostnamen mit
+  nackten Doppelpunkten werden abgelehnt; die HA-Zeitanzeige nutzt den
+  Zeitzonen-Cache.
+- **HA-Bausteine:** `has_probe_rule` prüft auch die Priorität; `ha.notify`
+  validiert den Instanznamen; `parse_peer_bundle` begrenzt die Größe (1 MiB)
+  und lehnt doppelte JSON-Schlüssel ab; `ha.ctl status` zeigt die letzte
+  Probe als lesbaren Zeitstempel; interne Fehlerdetails gehen nicht mehr an
+  den Peer.
+- **CI/Probe:** GitHub-Release-Job (Notes aus dem CHANGELOG) beim Tag-Push,
+  Dependabot für pip und Actions, Smoke-Test zusätzlich mit
+  `PANEL_PORT=18080`, concurrency-Gruppe in `tests.yml`, E2E-Projektname pro
+  Lauf überschreibbar, Health-Container mit Readiness-Check, `VIP_TIMEOUT`
+  skalierbar, `compose up` im try-Block und explizite `ProbeFailure` statt
+  nacktem `assert` in `run_e2e.py`.
+
 ## 2.2.2 – Userspace-Tunnel, Agent-Härtung, automatischer Panel-Abgleich
 
 - **Login-Härtung:** Das `next`-Ziel nach erfolgreicher Anmeldung wird nur noch

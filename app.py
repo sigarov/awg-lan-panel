@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import hmac
 import html
 import ipaddress
@@ -21,6 +22,8 @@ import tempfile
 import threading
 import time
 import urllib.request
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -31,6 +34,7 @@ from flask import (Flask, Response, flash, get_flashed_messages, redirect,
                    render_template_string, request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from ha import common as ha_common
 from ha import ipc as ha_ipc
 from ha import panel as ha_panel
 from ha.fileutil import atomic_write_bytes
@@ -86,6 +90,22 @@ _speed_state: dict[str, dict[str, float | None]] = {}
 _speed_last_poll = 0.0
 _TZ_CACHE: dict[Path, str] = {}
 
+# HA-Sync: integritätsgeschützt (HMAC), zeitfenster-begrenzt und pro
+# Absender-IP gedrosselt, damit ein L2-Angreifer oder ein defekter Peer
+# weder Gerätelisten manipulieren noch den Panel-Lock lahmlegen kann.
+SYNC_TS_WINDOW = 60.0
+SYNC_RATE_WINDOW = 60.0
+SYNC_RATE_MAX = 30
+_SYNC_RATE_LOCK = threading.Lock()
+_SYNC_RATE: dict[str, list[float]] = {}
+
+# Tunnel-Überwachung: /healthz meldet den verlorenen Tunnel erst, nachdem er
+# einmal erfolgreich aufgebaut war; der Sampler versucht ihn höchstens alle
+# TUNNEL_RECONNECT_INTERVAL Sekunden neu aufzubauen.
+_TUNNEL_SEEN_UP = False
+TUNNEL_RECONNECT_INTERVAL = 60.0
+_last_reconnect_attempt = 0.0
+
 
 def _port_from_env(raw: str | None) -> int:
     value = (raw or "").strip() or "8080"
@@ -98,8 +118,16 @@ def _port_from_env(raw: str | None) -> int:
     return port
 
 
+def _bind_from_env(raw: str | None) -> str:
+    value = (raw or "").strip() or "0.0.0.0"
+    if (any(ch.isspace() for ch in value) or any(ord(ch) < 0x20 for ch in value)
+            or not re.fullmatch(r"[A-Za-z0-9._:-]+", value) or value.startswith(("-", "."))):
+        raise ValueError(f"PANEL_BIND_ADDR ist keine gültige Lauschadresse: {value!r}")
+    return value
+
+
 PORT = _port_from_env(os.environ.get("PANEL_PORT"))
-BIND = os.environ.get("PANEL_BIND_ADDR", "").strip() or "0.0.0.0"
+BIND = _bind_from_env(os.environ.get("PANEL_BIND_ADDR"))
 
 
 class PanelError(RuntimeError):
@@ -152,6 +180,15 @@ def init_db() -> None:
             for ip in _read_legacy_list():
                 conn.execute("INSERT OR IGNORE INTO clients(ip,created_at) VALUES(?,?)", (ip, _now_iso()))
             conn.execute("INSERT OR REPLACE INTO settings VALUES('legacy_import_done','1')")
+    # Passwort-Hashes gehören nicht in für andere Host-Benutzer lesbare
+    # Dateien. Der Container läuft als root; der Bind (DATA_DIR) selbst
+    # bleibt unangetastet, damit Backups außerhalb des Containers weiter
+    # funktionieren.
+    for path in (DB_PATH, Path(str(DB_PATH) + "-wal"), Path(str(DB_PATH) + "-shm")):
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
 
 def _get_setting_conn(conn, key: str, default: str) -> str:
@@ -323,6 +360,31 @@ def parse_client_ip(raw: str | None) -> str:
             raise ValueError("Diese Adresse liegt nicht im erlaubten LAN-Netz (PANEL_ALLOWED_NET).")
         if any(net.prefixlen < 31 and addr in (net.network_address, net.broadcast_address) for net in nets if addr in net):
             raise ValueError("Netzwerk- und Broadcast-Adresse können kein Gerät sein.")
+    # Netz-/Broadcast-Schutz auch ohne PANEL_ALLOWED_NET (aus LAN_CIDR).
+    try:
+        lan = lan_network()
+    except PanelError:
+        lan = None
+    if lan is not None and lan.prefixlen < 31 and addr in (lan.network_address, lan.broadcast_address):
+        raise ValueError("Netzwerk- und Broadcast-Adresse können kein Gerät sein.")
+    # Node-/Peer-IP und VIP sind immer für die HA-Infrastruktur reserviert –
+    # ein Gerät mit der eigenen Host-IP würde den gesamten Host-Verkehr
+    # (SSH, HTTP, VRRP) in den Tunnel lenken.
+    try:
+        ha_raw = get_setting("ha_settings", "")
+    except sqlite3.Error:
+        ha_raw = ""
+    if ha_raw:
+        try:
+            ha_settings = ha_panel.HaPanelSettings.from_json(ha_raw)
+        except ValidationError:
+            ha_settings = None
+        if ha_settings is not None:
+            reserved = {ha_settings.local.physical_ip,
+                        ha_settings.peer.physical_ip,
+                        ha_settings.cluster.vip}
+            if str(addr) in reserved:
+                raise ValueError("Diese Adresse ist für die HA-Infrastruktur reserviert.")
     return str(addr)
 
 
@@ -697,7 +759,9 @@ def validate_conf(text: str) -> str:
         if pd.get("presharedkey") and not _key_ok(pd["presharedkey"]):
             raise ValueError(f"Peer {idx}: PresharedKey ist ungültig.")
         endpoint = pd.get("endpoint", "")
-        match = re.fullmatch(r"(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9_.:-]+):(\d{1,5})", endpoint)
+        # IPv6 nur in Klammern; nackte Doppelpunkte im Hostnamen lehnt der
+        # Parser ab (awg-quick würde sonst erst beim Verbinden scheitern).
+        match = re.fullmatch(r"(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9_.-]+):(\d{1,5})", endpoint)
         if not match or not 1 <= int(match.group(2)) <= 65535:
             raise ValueError(f"Peer {idx}: Endpoint fehlt oder ist ungültig.")
         if not pd.get("allowedips"):
@@ -767,6 +831,7 @@ def tunnel_down() -> None:
 
 
 def tunnel_up() -> None:
+    global _TUNNEL_SEEN_UP
     for tool in ("awg", "awg-quick", "ip", "iptables"):
         _require_tool(tool)
     # Userspace-Fallback (z. B. Host ohne amneziawg-Kernelmodul): das
@@ -784,6 +849,7 @@ def tunnel_up() -> None:
     proc = sh("awg-quick", "up", str(TUNNEL_CONF), capture=False)
     if proc.returncode != 0:
         raise PanelError(f"Befehl fehlgeschlagen: awg-quick up {TUNNEL_CONF} (Code {proc.returncode})")
+    _TUNNEL_SEEN_UP = True
 
 
 def save_tunnel_config(text: str) -> None:
@@ -886,6 +952,14 @@ def hostname(ip: str) -> str:
             _HOSTNAME_CACHE.clear()
         _HOSTNAME_CACHE[ip] = (time.monotonic() + ttl, name)
     return name
+
+
+def hostnames(ips: list[str]) -> dict[str, str]:
+    """Reverse-DNS für alle Geräte parallel statt sequenziell je 0,5 s."""
+    if not ips:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(16, len(ips)), thread_name_prefix="awg-rdns") as pool:
+        return dict(zip(ips, pool.map(hostname, ips)))
 
 
 def neigh() -> dict[str, str]:
@@ -1111,6 +1185,12 @@ def _error(message: str, status: int) -> Response:
 
 @app.get("/healthz")
 def healthz() -> Response:
+    # Verlorener Tunnel: Der Docker-Healthcheck soll den Container neu
+    # starten, damit load_tunnel_on_start() den Tunnel wieder aufbaut –
+    # aber erst, wenn er zuvor schon einmal erfolgreich aufgebaut war
+    # (sonst Start-Restart-Schleife, solange der Router nicht erreichbar ist).
+    if TUNNEL_CONF.exists() and _TUNNEL_SEEN_UP and not _interface_exists():
+        return Response("tunnel down\n", status=503, mimetype="text/plain")
     return Response("ok\n", mimetype="text/plain")
 
 
@@ -1186,12 +1266,10 @@ def index():
     period_label, period_key = period_labels[period]
     confirm_del = request.args.get("confirm_del", "")
     speeds = speed_snapshot()
-    hosts: dict[str, str] = {}
+    hosts = hostnames(ips)
 
     def host_for(ip: str) -> str:
-        if ip not in hosts:
-            hosts[ip] = hostname(ip)
-        return hosts[ip]
+        return hosts.get(ip, "")
 
     token = csrf_token()
     rows = ""
@@ -1334,7 +1412,7 @@ def add():
         if ip not in ips:
             try:
                 _replace_clients(ips, ips + [ip])
-            except (OSError, PanelError) as exc:
+            except (OSError, PanelError, sqlite3.Error) as exc:
                 log.exception("Hinzufügen von %s fehlgeschlagen", ip)
                 flash(f"Gerät konnte nicht hinzugefügt werden: {exc}", "error")
                 return redirect(url_for("index", period=period))
@@ -1357,7 +1435,7 @@ def delete():
         if ip in ips:
             try:
                 _replace_clients(ips, [x for x in ips if x != ip])
-            except (OSError, PanelError) as exc:
+            except (OSError, PanelError, sqlite3.Error) as exc:
                 log.exception("Entfernen von %s fehlgeschlagen", ip)
                 flash(f"Gerät konnte nicht entfernt werden: {exc}", "error")
                 return redirect(url_for("index", period=period))
@@ -1446,10 +1524,24 @@ def client_config(ip: str):
     try:
         gateway, netmask = host_ip_info()
         lan = lan_network()
-        net = ipaddress.IPv4Network(f"{gateway}/{netmask}", strict=False)
-        prefix = str(net.prefixlen)
     except PanelError as exc:
         return _error(str(exc), 503)
+    # Im HA-Betrieb müssen die Geräte die VIP als Gateway verwenden, sonst
+    # bringt der Failover für sie nichts.
+    vip = None
+    try:
+        ha_raw = get_setting("ha_settings", "")
+    except sqlite3.Error:
+        ha_raw = ""
+    if ha_raw:
+        try:
+            vip = ha_panel.HaPanelSettings.from_json(ha_raw).cluster.vip
+        except ValidationError:
+            vip = None
+    if vip is not None:
+        gateway = vip
+    net = ipaddress.IPv4Network(f"{gateway}/{netmask}", strict=False)
+    prefix = str(net.prefixlen)
     body = f"""
 <h1>Client-Konfiguration</h1>
 <p><a class=btn secondary href='{url_for('index')}'>Zurück zu den Geräten</a></p>
@@ -1463,7 +1555,7 @@ def client_config(ip: str):
 <tr><th>Alternativer DNS</th><td><code>{_esc(CLIENT_DNS[1] if len(CLIENT_DNS) > 1 else '')}</code></td></tr>
 <tr><th>IPv6</th><td>deaktiviert (im Router abgeschaltet)</td></tr>
 </table>
-<p class=small>Das Gateway muss der Ubuntu-Host sein, nicht der Router. DNS nicht auf den Router stellen, damit DNS durch den Tunnel läuft.</p></div>"""
+<p class=small>{'Das Gateway ist die HA-VIP; beide Nodes kündigen sie bei Bedarf an.' if vip else 'Das Gateway muss der Ubuntu-Host sein, nicht der Router.'} DNS nicht auf den Router stellen, damit DNS durch den Tunnel läuft.</p></div>"""
     return render_template_string(page("Client-Konfiguration", body))
 
 
@@ -1633,7 +1725,7 @@ def _ha_time(value: object) -> str:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return "–"
     try:
-        tz = ZoneInfo(get_setting("timezone", "Europe/Berlin"))
+        tz = ZoneInfo(_timezone_name())
         return datetime.fromtimestamp(float(value), tz).strftime("%d.%m.%Y %H:%M:%S")
     except (OverflowError, OSError, ValueError, ZoneInfoNotFoundError):
         return "–"
@@ -1781,38 +1873,78 @@ def ha_sync_devices(ips: list[str]) -> None:
     try:
         cluster = settings.cluster.with_devices(ips, settings.cluster.revision + 1)
         updated = ha_panel.HaPanelSettings(
-            local=settings.local, peer=settings.peer, cluster=cluster
+            local=settings.local, peer=settings.peer, cluster=cluster,
+            vip_pool=settings.vip_pool,
         )
     except ValidationError as exc:
         raise PanelError(f"HA-Konfiguration: {exc}") from exc
-    ha_panel.write_config_files(HA_CONFIG_DIR, updated)
-    try:
-        set_setting("ha_settings", updated.to_json())
-    except sqlite3.Error as exc:
-        try:
-            ha_panel.write_config_files(HA_CONFIG_DIR, settings)
-        except OSError:
-            log.exception("HA-Konfiguration konnte nach Datenbankfehler nicht zurückgeschrieben werden")
-        raise PanelError(f"HA-Einstellungen konnten nicht gespeichert werden: {exc}") from exc
+    _ha_store_settings(updated, rollback=settings)
     log.info("HA-Konfiguration: Geräteliste übernommen, Revision %d", cluster.revision)
     _ha_push_sync(updated)
 
 
-def _ha_push_sync(settings: ha_panel.HaPanelSettings) -> None:
-    """Teilt der Gegen-Node Geräteliste/Revision mit (best effort, wirft nie).
+def _ha_store_settings(
+    updated: ha_panel.HaPanelSettings, *, rollback: ha_panel.HaPanelSettings | None = None
+) -> None:
+    """Schreibt Konfigdateien und Panel-DB; bei DB-Fehler werden die Dateien zurückgerollt."""
+    ha_panel.write_config_files(HA_CONFIG_DIR, updated)
+    try:
+        set_setting("ha_settings", updated.to_json())
+    except sqlite3.Error as exc:
+        if rollback is not None:
+            try:
+                ha_panel.write_config_files(HA_CONFIG_DIR, rollback)
+            except OSError:
+                log.exception("HA-Konfiguration konnte nach Datenbankfehler nicht zurückgeschrieben werden")
+        raise PanelError(f"HA-Einstellungen konnten nicht gespeichert werden: {exc}") from exc
 
-    Die Gegen-Node prüft Absender-IP und Cluster-ID; ein nicht erreichbarer
-    Peer (z. B. während eines Failovers) ist kein Fehler.
+
+def _sync_secret() -> str:
+    """Gemeinsames Geheimnis beider Panels für den Sync-HMAC (fail-closed)."""
+    return (os.environ.get("PANEL_SYNC_SECRET", "").strip()
+            or os.environ.get("PANEL_SECRET", "").strip())
+
+
+def _sync_hmac(cluster_raw: dict, ts: int, secret: str) -> str:
+    canonical = json.dumps(
+        {"cluster": cluster_raw, "ts": ts},
+        separators=(",", ":"), sort_keys=True, ensure_ascii=False,
+    ).encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+
+
+def _sync_rate_ok(remote: str) -> bool:
+    now = time.time()
+    with _SYNC_RATE_LOCK:
+        stamps = [t for t in _SYNC_RATE.get(remote, ()) if now - t < SYNC_RATE_WINDOW]
+        if len(stamps) >= SYNC_RATE_MAX:
+            _SYNC_RATE[remote] = stamps
+            return False
+        stamps.append(now)
+        _SYNC_RATE[remote] = stamps
+        return True
+
+
+def _sync_devices_key(devices: Sequence[str]) -> str:
+    return ",".join(sorted(devices))
+
+
+def _ha_push_sync(settings: ha_panel.HaPanelSettings) -> None:
+    """Teilt der Gegen-Node die Cluster-Konfiguration mit (best effort, wirft nie).
+
+    Der Payload ist mit einem HMAC über das gemeinsame ``PANEL_SYNC_SECRET``
+    (Fallback ``PANEL_SECRET``) signiert; ohne konfiguriertes Secret wird
+    nicht gesendet. Beide Panels müssen denselben ``PANEL_PORT`` verwenden,
+    damit die Peer-URL stimmt.
     """
     peer_ip = settings.peer.physical_ip
-    if not peer_ip:
+    secret = _sync_secret()
+    if not peer_ip or not secret:
         return
+    ts = int(time.time())
+    cluster_raw = settings.cluster.to_dict()
     payload = json.dumps(
-        {
-            "cluster_id": settings.cluster.cluster_id,
-            "revision": settings.cluster.revision,
-            "devices": list(settings.cluster.devices),
-        },
+        {"cluster": cluster_raw, "ts": ts, "mac": _sync_hmac(cluster_raw, ts, secret)},
         separators=(",", ":"),
     ).encode("utf-8")
     url = f"http://{peer_ip}:{PORT}/ha/sync"
@@ -1828,52 +1960,108 @@ def _ha_push_sync(settings: ha_panel.HaPanelSettings) -> None:
         log.info("HA-Sync zur Gegen-Node %s nicht möglich (offline?): %s", url, exc)
 
 
+def _ha_adopt_cluster(cluster: ClusterConfig, revision: int) -> None:
+    """Übernimmt eine bereits validierte Cluster-Konfiguration mit fester Revision."""
+    raw = get_setting("ha_settings", "")
+    if not raw:
+        raise PanelError("HA ist auf dieser Node nicht konfiguriert.")
+    try:
+        settings = ha_panel.HaPanelSettings.from_json(raw)
+    except ValidationError as exc:
+        raise PanelError(f"HA-Einstellungen sind unlesbar: {exc}") from exc
+    target = (
+        cluster if cluster.revision == revision
+        else cluster.with_devices(list(cluster.devices), revision)
+    )
+    updated = ha_panel.HaPanelSettings(
+        local=settings.local, peer=settings.peer, cluster=target,
+        vip_pool=settings.vip_pool,
+    )
+    _ha_store_settings(updated, rollback=settings)
+    log.info("HA-Sync: Cluster-Konfiguration übernommen, Revision %d", target.revision)
+    _ha_push_sync(updated)
+
+
 @app.post("/ha/sync")
 def ha_sync_receive():
-    """Empfängt Geräteliste/Revision der Gegen-Node (kein Login, nur Peer-IP + Cluster-ID)."""
+    """Empfängt die Cluster-Konfiguration der Gegen-Node (HMAC statt Login).
+
+    Authentifiziert über das gemeinsame Secret, ein Zeitfenster und eine
+    Anfrage-Drossel; die Absender-IP ist keine Identität mehr (sie bricht
+    hinter Docker-Port-Mappings ohnehin). Übernommen wird nur, wenn
+    (Revision, Geräteliste) des Absenders strikt größer ist als der eigene
+    Stand – das verhindert Ping-Pong bei gleichzeitigen Änderungen.
+    """
     settings, _settings_error = _ha_stored_settings()
     if settings is None:
         return {"ok": False, "error": "HA ist auf dieser Node nicht konfiguriert."}, 404
-    if request.remote_addr != settings.peer.physical_ip:
-        log.warning("HA-Sync von fremder Adresse %s abgelehnt", request.remote_addr)
+    secret = _sync_secret()
+    if not secret:
+        log.warning("HA-Sync abgelehnt: PANEL_SYNC_SECRET/PANEL_SECRET ist nicht konfiguriert")
         return {"ok": False, "error": "forbidden"}, 403
+    remote = request.remote_addr or "-"
+    if not _sync_rate_ok(remote):
+        log.warning("HA-Sync: zu viele Anfragen von %s", remote)
+        return {"ok": False, "error": "too_many_requests"}, 429
+    if not request.is_json:
+        return {"ok": False, "error": "bad_request"}, 400
     try:
-        data = json.loads(request.get_data(as_text=True) or "")
+        data = json.loads(request.get_data(as_text=True) or "",
+                          object_pairs_hook=ha_common.strict_object)
     except ValueError:
         return {"ok": False, "error": "bad_request"}, 400
-    if not isinstance(data, dict) or data.get("cluster_id") != settings.cluster.cluster_id:
-        return {"ok": False, "error": "forbidden"}, 403
-    revision = data.get("revision")
-    devices = data.get("devices")
-    if (
-        isinstance(revision, bool) or not isinstance(revision, int) or revision < 0
-        or not isinstance(devices, list)
-        or not all(isinstance(item, str) for item in devices)
-    ):
+    if not isinstance(data, dict):
         return {"ok": False, "error": "bad_request"}, 400
-    if revision <= settings.cluster.revision or list(devices) == list(settings.cluster.devices):
-        return {"ok": True, "adopted": False, "revision": settings.cluster.revision}
+    mac_raw, ts_raw, cluster_raw = data.get("mac"), data.get("ts"), data.get("cluster")
+    if (not isinstance(mac_raw, str) or isinstance(ts_raw, bool)
+            or not isinstance(ts_raw, (int, float)) or not isinstance(cluster_raw, dict)):
+        return {"ok": False, "error": "bad_request"}, 400
+    ts = int(ts_raw)
+    if abs(time.time() - ts) > SYNC_TS_WINDOW:
+        return {"ok": False, "error": "forbidden"}, 403
+    if not hmac.compare_digest(_sync_hmac(cluster_raw, ts, secret), mac_raw):
+        log.warning("HA-Sync: ungültige Signatur von %s", remote)
+        return {"ok": False, "error": "forbidden"}, 403
     try:
-        validated = [parse_client_ip(item) for item in devices]
+        cluster = ClusterConfig.from_dict(cluster_raw)
+    except ValidationError as exc:
+        return {"ok": False, "error": f"Ungültige Cluster-Daten: {exc}"}, 400
+    if cluster.cluster_id != settings.cluster.cluster_id:
+        return {"ok": False, "error": "forbidden"}, 403
+    try:
+        ha_panel.validate_pair(settings.local, settings.peer, cluster)
+    except ValidationError as exc:
+        return {"ok": False, "error": f"Ungültige Cluster-Daten: {exc}"}, 400
+    try:
+        validated = [parse_client_ip(item) for item in cluster.devices]
     except ValueError as exc:
         return {"ok": False, "error": f"Ungültiges Gerät: {exc}"}, 400
+    if len(set(validated)) != len(validated):
+        return {"ok": False, "error": "Ungültiges Gerät: doppelte Adressen."}, 400
+    if list(validated) != list(cluster.devices):
+        cluster = ClusterConfig.from_dict({**cluster.to_dict(), "devices": validated})
     with STATE_LOCK:
         current, _ = _ha_stored_settings()
-        if current is None or revision <= current.cluster.revision:
-            return {"ok": True, "adopted": False,
-                    "revision": current.cluster.revision if current else revision}
-        if list(validated) == list(current.cluster.devices):
+        if current is None:
+            return {"ok": False, "error": "HA ist auf dieser Node nicht konfiguriert."}, 404
+        incoming = (cluster.revision, _sync_devices_key(cluster.devices))
+        local = (current.cluster.revision, _sync_devices_key(current.cluster.devices))
+        if incoming <= local:
             return {"ok": True, "adopted": False, "revision": current.cluster.revision}
+        target_revision = (
+            cluster.revision if cluster.revision > current.cluster.revision
+            else current.cluster.revision + 1
+        )
         try:
-            # Übernimmt Geräteliste + Regeln und erhöht die Revision (ha_sync_devices).
-            _replace_clients(read_list(), validated)
-        except (ValueError, PanelError, OSError, sqlite3.Error) as exc:
-            log.exception("HA-Sync: Übernahme der Geräteliste fehlgeschlagen")
-            return {"ok": False, "error": str(exc)}, 400
+            if list(cluster.devices) != read_list():
+                _replace_clients(read_list(), list(cluster.devices))
+            _ha_adopt_cluster(cluster, target_revision)
+        except (ValueError, PanelError, OSError, sqlite3.Error):
+            log.exception("HA-Sync: Übernahme der Cluster-Konfiguration fehlgeschlagen")
+            return {"ok": False, "error": "Übernahme der HA-Konfiguration fehlgeschlagen."}, 400
         updated, _ = _ha_stored_settings()
-        log.info("HA-Sync: Geräteliste der Gegen-Node übernommen")
         return {"ok": True, "adopted": True,
-                "revision": updated.cluster.revision if updated else revision}
+                "revision": updated.cluster.revision if updated else target_revision}
 
 
 def _ha_action_form(endpoint: str, label: str, *, field: tuple[str, str] | None = None,
@@ -2482,10 +2670,26 @@ def ha_import():
 
 
 def sampler_loop() -> None:
+    global _last_reconnect_attempt
     while not STOP_EVENT.wait(SAMPLE_INTERVAL):
         try:
             with STATE_LOCK:
                 sample_counters()
+                if TUNNEL_CONF.exists() and not _interface_exists():
+                    # Tunnel verloren (z. B. Router-Neustart): mit Abstand
+                    # neu aufbauen. Unter dem Lock, weil awg-quick/ip sonst
+                    # mit Geräte-Änderungen kollidieren könnten; der Versuch
+                    # läuft höchstens alle TUNNEL_RECONNECT_INTERVAL s.
+                    now = time.monotonic()
+                    if now - _last_reconnect_attempt >= TUNNEL_RECONNECT_INTERVAL:
+                        _last_reconnect_attempt = now
+                        try:
+                            log.warning("Tunnel %s fehlt – versuche Neuaufbau", DEV)
+                            tunnel_up()
+                            apply_rules()
+                        except (OSError, PanelError) as exc:
+                            log.warning("Tunnel neu verbinden fehlgeschlagen: %s", exc)
+                    continue
                 if _interface_exists():
                     ensure_forward()
                     ensure_nat()

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import hmac
 import json
 import re
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -19,7 +22,7 @@ from ha.agent import AgentPaths, AgentSettings, create_agent
 from ha.agentstate import ProbeCheck, ProbeRound
 from ha.command import CommandResult
 from ha.ipc import IpcClientError
-from ha.model import ValidationError
+from ha.model import MAX_DEVICES, ValidationError
 from ha.probe import ProbeResult
 
 LOCAL_ID = "a" * 32
@@ -507,11 +510,11 @@ def test_device_add_and_remove_bump_revision_and_update_cluster(admin_client, pa
     stored = ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings"))
     assert stored.cluster == cluster
 
-    # Ein Gerät, das die physische Node-IP ist, wird abgelehnt (Paarungsregel).
+    # Ein Gerät, das die physische Node-IP ist, wird direkt abgelehnt
+    # (parse_client_ip kennt die reservierten HA-Adressen).
     response = admin_client.post("/add", data={"csrf_token": csrf(admin_client), "ip": "192.168.10.11"})
-    assert response.status_code == 302
-    page = admin_client.get(response.headers["Location"]).get_data(as_text=True)
-    assert "Gerät konnte nicht hinzugefügt werden" in page
+    assert response.status_code == 400
+    assert b"reserviert" in response.data
     assert panel.read_list() == [DEVICE, "192.168.10.51"]
     assert ha_panel.read_config_files(panel.HA_CONFIG_DIR)[1].revision == 2
 
@@ -862,22 +865,24 @@ def test_panel_saved_files_are_read_by_real_agent_and_revision_is_adopted(
     assert status["cluster"]["vip"] == "192.168.10.200"
     assert status["health"]["state"] == "unknown"
 
-    # Gesund werden lassen; eine neue Revision setzt Health zurück.
+    # Gesund werden lassen; eine reine VRID-Revision setzt Health NICHT
+    # zurück (nur probe-relevante Änderungen tun das – S5).
     assert agent.record_probe_round(healthy_round(1000.0)).value == "unknown"
     assert agent.record_probe_round(healthy_round(1001.0)).value == "healthy"
     response = save_form(admin_client, vrid="52", expected_revision="1")
     assert response.status_code == 302
     assert agent.tick(1002.0) is True
     assert agent.cluster.revision == 2 and agent.cluster.vrid == 52
-    assert agent.state.health.state.value == "unknown"
+    assert agent.state.health.state.value == "healthy"
     assert agent.last_errors["config"] is None
     assert agent.status(1002.0)["config_hash"] == \
         ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings")).cluster.config_hash()
 
-    # Geräteänderung über /add -> Revision 3 in cluster.json, Agent übernimmt sie.
+    # Geräteänderung über /add -> Revision 3 in cluster.json, Agent übernimmt
+    # sie ebenfalls ohne Health-Reset (Geräte sind nicht probe-relevant).
     monkeypatch.setattr(panel, "apply_rules", lambda *a, **k: None)
     monkeypatch.setattr(panel, "sample_counters", lambda: None)
-    assert agent.record_probe_round(healthy_round(1002.0)).value == "unknown"
+    assert agent.record_probe_round(healthy_round(1002.0)).value == "healthy"
     assert agent.record_probe_round(healthy_round(1002.5)).value == "healthy"
     response = admin_client.post("/add", data={"csrf_token": csrf(admin_client),
                                                 "ip": "192.168.10.51"})
@@ -887,7 +892,7 @@ def test_panel_saved_files_are_read_by_real_agent_and_revision_is_adopted(
     assert agent.tick(1003.0) is True
     assert agent.cluster.revision == 3
     assert agent.cluster.devices == (DEVICE, "192.168.10.51")
-    assert agent.state.health.state.value == "unknown"
+    assert agent.state.health.state.value == "healthy"
     assert agent.last_errors["config"] is None
 
     status = agent.status(1003.0)
@@ -900,6 +905,13 @@ def test_panel_saved_files_are_read_by_real_agent_and_revision_is_adopted(
     assert response.status_code == 302
     assert agent.tick(1004.0) is True
     assert agent.cluster.revision == 4 and agent.cluster.devices == (DEVICE,)
+
+    # Probe-relevante Änderung (probe_timeout) setzt Health dagegen zurück.
+    response = save_form(admin_client, probe_timeout="2.5", expected_revision="4")
+    assert response.status_code == 302
+    assert agent.tick(1005.0) is True
+    assert agent.cluster.revision == 5
+    assert agent.state.health.state.value == "unknown"
 
 
 def test_real_agent_status_is_rendered_and_actions_reach_its_handle_command(
@@ -1059,25 +1071,65 @@ def test_config_form_rejects_half_set_or_invalid_vip_pool(admin_client, panel):
     assert "vip_pool" in response.get_data(as_text=True)
 
 
+def test_config_form_without_pool_shows_no_suggestions(admin_client, panel):
+    write_sample_ha(panel)
+    body = admin_client.get("/ha/config").get_data(as_text=True)
+    assert "ha-vip-suggestions" not in body
+    assert "list='ha-vip-suggestions'" not in body
+
+
+def test_config_form_with_exhausted_pool_shows_no_suggestions(admin_client, panel):
+    # Der Pool enthält nur ausgeschlossene Adressen (Node/Peer/VIP/Geräte).
+    write_sample_ha(panel)
+    save_form(admin_client, vip_pool_start="192.168.10.200",
+              vip_pool_end="192.168.10.200")
+    body = admin_client.get("/ha/config").get_data(as_text=True)
+    assert "ha-vip-suggestions" not in body
+
+
+def test_config_form_caps_suggestions_at_eight(admin_client, panel):
+    save_form(admin_client, vip_pool_start="192.168.10.201",
+              vip_pool_end="192.168.10.230")
+    body = admin_client.get("/ha/config").get_data(as_text=True)
+    options = re.findall(r"<option value='([^']+)'></option>", body)
+    assert 0 < len(options) <= 8
+
+
 # ---------------------------------------------- Automatischer Panel-Abgleich
 
-def test_ha_sync_rejects_foreign_source_and_wrong_cluster(admin_client, panel):
-    settings = write_sample_ha(panel)
-    foreign = {"cluster_id": settings.cluster.cluster_id, "revision": 9, "devices": [DEVICE]}
-    assert admin_client.post("/ha/sync", json=foreign,
-                             environ_base={"REMOTE_ADDR": "192.168.10.99"}).status_code == 403
-    peer = {"REMOTE_ADDR": settings.peer.physical_ip}
-    wrong_cluster = {"cluster_id": "f" * 32, "revision": 9, "devices": [DEVICE]}
-    assert admin_client.post("/ha/sync", json=wrong_cluster, environ_base=peer).status_code == 403
-    malformed = {"cluster_id": settings.cluster.cluster_id, "revision": "x", "devices": []}
-    assert admin_client.post("/ha/sync", json=malformed, environ_base=peer).status_code == 400
-    bad_devices = {"cluster_id": settings.cluster.cluster_id, "revision": 9, "devices": [42]}
-    assert admin_client.post("/ha/sync", json=bad_devices, environ_base=peer).status_code == 400
+SYNC_SECRET = "test-sync-secret"
 
 
-def test_ha_sync_adopts_newer_device_list(admin_client, panel, monkeypatch):
-    settings = write_sample_ha(panel, devices=(DEVICE,))
-    add_client(panel)
+def sync_payload(
+    panel,
+    cluster,
+    *,
+    ts: int | None = None,
+    secret: str = SYNC_SECRET,
+    mac_override: str | None = None,
+) -> dict:
+    """Baut einen gültig signierten /ha/sync-Payload (wie _ha_push_sync)."""
+    cluster_raw = cluster.to_dict() if hasattr(cluster, "to_dict") else dict(cluster)
+    ts_value = int(time.time()) if ts is None else ts
+    canonical = json.dumps(
+        {"cluster": cluster_raw, "ts": ts_value},
+        separators=(",", ":"), sort_keys=True, ensure_ascii=False,
+    ).encode("utf-8")
+    mac = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    return {"cluster": cluster_raw, "ts": ts_value, "mac": mac_override or mac}
+
+
+def _sync_post(client, payload, *, remote="192.168.10.12", content_type=True):
+    kwargs = {"json": payload} if content_type else {"data": json.dumps(payload)}
+    return client.post("/ha/sync", environ_base={"REMOTE_ADDR": remote}, **kwargs)
+
+
+def _mute_sync_io(panel, monkeypatch):
+    """Ersetzt Regel-/Netz-IO, damit Sync-Tests nur die Logik prüfen."""
+    monkeypatch.setattr(panel, "sample_counters", lambda: None)
+    monkeypatch.setattr(panel, "apply_rules", lambda ips=None, **kw: None)
+    monkeypatch.setattr(panel, "_write_legacy", lambda ips: None)
+    monkeypatch.setattr(panel, "_write_tunnel_conf", lambda text: None)
 
     class FakeResponse:
         status = 200
@@ -1088,17 +1140,65 @@ def test_ha_sync_adopts_newer_device_list(admin_client, panel, monkeypatch):
         def __exit__(self, *args):
             return False
 
-    monkeypatch.setattr(panel, "sample_counters", lambda: None)
-    monkeypatch.setattr(panel, "apply_rules", lambda ips=None, **kw: None)
-    monkeypatch.setattr(panel, "_write_legacy", lambda ips: None)
     monkeypatch.setattr(panel.urllib.request, "urlopen", lambda *a, **k: FakeResponse())
-    payload = {
-        "cluster_id": settings.cluster.cluster_id,
-        "revision": settings.cluster.revision + 1,
-        "devices": [DEVICE, "192.168.10.60"],
-    }
-    response = admin_client.post("/ha/sync", json=payload,
-                                 environ_base={"REMOTE_ADDR": settings.peer.physical_ip})
+    return FakeResponse
+
+
+def test_ha_sync_rejects_without_shared_secret(admin_client, panel, monkeypatch):
+    settings = write_sample_ha(panel)
+    monkeypatch.delenv("PANEL_SYNC_SECRET", raising=False)
+    monkeypatch.delenv("PANEL_SECRET", raising=False)
+    payload = sync_payload(panel, settings.cluster)
+    response = _sync_post(admin_client, payload)
+    assert response.status_code == 403
+    # Ohne Secret sendet der Sender auch nichts (fail-closed).
+    calls = []
+    monkeypatch.setattr(panel.urllib.request, "urlopen", lambda *a, **k: calls.append(1))
+    panel._ha_push_sync(settings)
+    assert calls == []
+
+
+def test_ha_sync_rejects_bad_signature_and_wrong_cluster(admin_client, panel, monkeypatch):
+    settings = write_sample_ha(panel)
+    _mute_sync_io(panel, monkeypatch)
+    # Fremde Absender-IP ist mit gültiger Signatur KEIN Grund mehr für 403
+    # (hinter Port-Mappings bricht die IP-Prüfung ohnehin).
+    ok = _sync_post(admin_client, sync_payload(panel, settings.cluster), remote="192.168.10.99")
+    assert ok.status_code == 200
+    # Falsche Signatur -> 403.
+    bad_mac = _sync_post(
+        admin_client, sync_payload(panel, settings.cluster, mac_override="0" * 64)
+    )
+    assert bad_mac.status_code == 403
+    # Falsche Cluster-ID -> 403.
+    foreign_cluster = panel.ClusterConfig.from_dict(
+        {**settings.cluster.to_dict(), "cluster_id": "f" * 32}
+    )
+    wrong_cluster = _sync_post(admin_client, sync_payload(panel, foreign_cluster))
+    assert wrong_cluster.status_code == 403
+    # Zu alter Zeitstempel -> 403.
+    stale = _sync_post(admin_client, sync_payload(panel, settings.cluster, ts=int(time.time()) - 3600))
+    assert stale.status_code == 403
+    # Kaputte Struktur -> 400.
+    malformed = _sync_post(admin_client, {"cluster": {}, "ts": "x", "mac": "x"})
+    assert malformed.status_code == 400
+    # Kein JSON-Content-Type -> 400.
+    no_ct = _sync_post(
+        admin_client,
+        sync_payload(panel, settings.cluster),
+        content_type=False,
+    )
+    assert no_ct.status_code == 400
+
+
+def test_ha_sync_adopts_newer_device_list(admin_client, panel, monkeypatch):
+    settings = write_sample_ha(panel, devices=(DEVICE,))
+    add_client(panel)
+    _mute_sync_io(panel, monkeypatch)
+    new_cluster = settings.cluster.with_devices(
+        (DEVICE, "192.168.10.60"), settings.cluster.revision + 1
+    )
+    response = _sync_post(admin_client, sync_payload(panel, new_cluster))
     assert response.status_code == 200
     assert response.get_json()["adopted"] is True
     stored = ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings", ""))
@@ -1107,32 +1207,132 @@ def test_ha_sync_adopts_newer_device_list(admin_client, panel, monkeypatch):
     assert panel.read_list() == [DEVICE, "192.168.10.60"]
 
 
-def test_ha_sync_ignores_equal_or_older_revision(admin_client, panel):
+def test_ha_sync_ignores_equal_or_older_revision(admin_client, panel, monkeypatch):
     settings = write_sample_ha(panel)
     add_client(panel)
-    peer = {"REMOTE_ADDR": settings.peer.physical_ip}
-    payload = {
-        "cluster_id": settings.cluster.cluster_id,
-        "revision": settings.cluster.revision,
-        "devices": ["192.168.10.60"],
-    }
-    response = admin_client.post("/ha/sync", json=payload, environ_base=peer)
+    _mute_sync_io(panel, monkeypatch)
+    # Ältere Revision -> abgelehnt.
+    assert save_form(admin_client, expected_revision=str(settings.cluster.revision)).status_code == 302
+    response = _sync_post(admin_client, sync_payload(panel, settings.cluster))
     assert response.status_code == 200
+    assert response.get_json()["adopted"] is False
+    assert panel.read_list() == [DEVICE]
+    # Kleinere Geräteliste bei älterer/kleinerer Revision -> abgelehnt
+    # (Tie-Break: die größere Liste gewinnt, siehe nächster Test).
+    tie = panel.ClusterConfig.from_dict(
+        {**settings.cluster.to_dict(), "devices": ["192.168.10.40"]}
+    )
+    response = _sync_post(admin_client, sync_payload(panel, tie))
     assert response.get_json()["adopted"] is False
     assert panel.read_list() == [DEVICE]
 
 
-def test_ha_sync_rejects_invalid_device(admin_client, panel):
+def test_ha_sync_tie_break_adopts_greater_device_list(admin_client, panel, monkeypatch):
+    settings = write_sample_ha(panel, devices=(DEVICE,))
+    add_client(panel)
+    _mute_sync_io(panel, monkeypatch)
+    # Gleiche Revision, aber lexikografisch größere Geräteliste: deterministisch
+    # übernehmen und Revision um eins erhöhen (kein Ping-Pong).
+    tie = panel.ClusterConfig.from_dict(
+        {**settings.cluster.to_dict(), "devices": ["192.168.10.60"]}
+    )
+    response = _sync_post(admin_client, sync_payload(panel, tie))
+    assert response.status_code == 200
+    assert response.get_json()["adopted"] is True
+    stored = ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings", ""))
+    assert list(stored.cluster.devices) == ["192.168.10.60"]
+    assert stored.cluster.revision == settings.cluster.revision + 1
+
+
+def test_ha_sync_adopts_higher_revision_with_same_devices(admin_client, panel, monkeypatch):
+    # W6: gleiche Geräte + höhere Revision -> Revision nachziehen, ohne Regeln
+    # anzufassen (dauerhafte "nicht synchron"-Drift beheben).
+    settings = write_sample_ha(panel, devices=(DEVICE,))
+    add_client(panel)
+    applied: list[list] = []
+    _mute_sync_io(panel, monkeypatch)
+    monkeypatch.setattr(panel, "apply_rules", lambda ips=None, **kw: applied.append(list(ips or [])))
+    newer = panel.ClusterConfig.from_dict(
+        {**settings.cluster.to_dict(), "revision": settings.cluster.revision + 3}
+    )
+    response = _sync_post(admin_client, sync_payload(panel, newer))
+    assert response.status_code == 200
+    assert response.get_json()["adopted"] is True
+    assert applied == []
+    stored = ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings", ""))
+    assert stored.cluster.revision == settings.cluster.revision + 3
+
+
+def test_ha_sync_adopts_cluster_changes(admin_client, panel, monkeypatch):
+    # W7: der Payload trägt die volle Cluster-Konfiguration (z. B. neuer
+    # probe_timeout), nicht nur Geräteliste/Revision.
+    settings = write_sample_ha(panel, devices=(DEVICE,))
+    add_client(panel)
+    _mute_sync_io(panel, monkeypatch)
+    newer = panel.ClusterConfig.from_dict(
+        {**settings.cluster.to_dict(),
+         "revision": settings.cluster.revision + 1,
+         "probe_timeout": 2.5}
+    )
+    response = _sync_post(admin_client, sync_payload(panel, newer))
+    assert response.status_code == 200
+    assert response.get_json()["adopted"] is True
+    stored = ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings", ""))
+    assert stored.cluster.probe_timeout == 2.5
+    assert stored.cluster.revision == settings.cluster.revision + 1
+
+
+def test_ha_sync_rejects_invalid_device(admin_client, panel, monkeypatch):
     settings = write_sample_ha(panel)
-    payload = {
-        "cluster_id": settings.cluster.cluster_id,
-        "revision": settings.cluster.revision + 1,
-        "devices": [DEVICE, "999.1.1.1"],
-    }
-    response = admin_client.post("/ha/sync", json=payload,
-                                 environ_base={"REMOTE_ADDR": settings.peer.physical_ip})
+    add_client(panel)
+    _mute_sync_io(panel, monkeypatch)
+    # Gültige IP außerhalb des LAN -> Paarungsprüfung lehnt ab.
+    bad = panel.ClusterConfig.from_dict(
+        {**settings.cluster.to_dict(),
+         "revision": settings.cluster.revision + 1,
+         "devices": ["10.9.9.9"]}
+    )
+    response = _sync_post(admin_client, sync_payload(panel, bad))
     assert response.status_code == 400
-    assert "Ungültiges Gerät" in response.get_json()["error"]
+    assert "Ungültige Cluster-Daten" in response.get_json()["error"]
+    assert panel.read_list() == [DEVICE]
+
+
+def test_ha_sync_rejects_duplicate_devices(admin_client, panel, monkeypatch):
+    settings = write_sample_ha(panel)
+    add_client(panel)
+    _mute_sync_io(panel, monkeypatch)
+    payload = sync_payload(
+        panel, {**settings.cluster.to_dict(), "devices": [DEVICE, DEVICE]}
+    )
+    response = _sync_post(admin_client, payload)
+    assert response.status_code == 400
+    assert panel.read_list() == [DEVICE]
+
+
+def test_ha_sync_limits_device_count_before_applying(admin_client, panel, monkeypatch):
+    # S2: Die Längengrenze muss VOR apply_rules greifen; ein Riesen-Payload
+    # darf keine Regel-Neuaufbauten auslösen.
+    settings = write_sample_ha(panel)
+    applied: list[list] = []
+    monkeypatch.setattr(panel, "sample_counters", lambda: None)
+    monkeypatch.setattr(panel, "apply_rules", lambda ips=None, **kw: applied.append(list(ips or [])))
+    many = [f"192.168.10.{i}" for i in range(2, 2 + MAX_DEVICES + 1)]
+    payload = sync_payload(panel, {**settings.cluster.to_dict(), "devices": many})
+    response = _sync_post(admin_client, payload)
+    assert response.status_code == 400
+    assert applied == []
+
+
+def test_ha_sync_rate_limits(admin_client, panel, monkeypatch):
+    settings = write_sample_ha(panel)
+    _mute_sync_io(panel, monkeypatch)
+    payload = sync_payload(panel, settings.cluster)
+    statuses = []
+    for _ in range(panel.SYNC_RATE_MAX + 2):
+        statuses.append(_sync_post(admin_client, payload).status_code)
+    assert statuses[:panel.SYNC_RATE_MAX] == [200] * panel.SYNC_RATE_MAX
+    assert statuses[-2:] == [429, 429]
 
 
 def test_device_change_pushes_sync_to_peer(admin_client, panel, monkeypatch):
@@ -1162,9 +1362,69 @@ def test_device_change_pushes_sync_to_peer(admin_client, panel, monkeypatch):
     assert url == f"http://{settings.peer.physical_ip}:{panel.PORT}/ha/sync"
     assert content_type == "application/json"
     sent = json.loads(payload_bytes.decode("utf-8"))
-    assert sent["cluster_id"] == settings.cluster.cluster_id
-    assert sent["devices"] == [DEVICE, "192.168.10.60"]
-    assert sent["revision"] == settings.cluster.revision + 1
+    assert sent["ts"] == int(sent["ts"])
+    assert abs(time.time() - sent["ts"]) <= 5
+    cluster = panel.ClusterConfig.from_dict(sent["cluster"])
+    assert cluster.cluster_id == settings.cluster.cluster_id
+    assert list(cluster.devices) == [DEVICE, "192.168.10.60"]
+    assert cluster.revision == settings.cluster.revision + 1
+    # Signatur ist über die gesendeten Felder gültig (wie der Empfänger prüft).
+    canonical = json.dumps(
+        {"cluster": sent["cluster"], "ts": sent["ts"]},
+        separators=(",", ":"), sort_keys=True, ensure_ascii=False,
+    ).encode("utf-8")
+    expected = hmac.new(SYNC_SECRET.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    assert hmac.compare_digest(expected, sent["mac"])
+
+
+def test_ha_config_save_pushes_sync_to_peer(admin_client, panel, monkeypatch):
+    settings = write_sample_ha(panel, devices=(DEVICE,))
+    calls = []
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(panel.urllib.request, "urlopen",
+                        lambda *a, **k: calls.append(1) or FakeResponse())
+    response = save_form(
+        admin_client, probe_timeout="2.5",
+        expected_revision=str(settings.cluster.revision),
+    )
+    assert response.status_code == 302
+    assert len(calls) == 1
+    stored = ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings", ""))
+    assert stored.cluster.revision == settings.cluster.revision + 1
+
+
+def test_ha_import_pushes_sync_to_peer(admin_client, panel, monkeypatch):
+    settings = write_sample_ha(panel, devices=(DEVICE,))
+    calls = []
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(panel.urllib.request, "urlopen",
+                        lambda *a, **k: calls.append(1) or FakeResponse())
+    bundle = ha_panel.peer_bundle_json(
+        ha_panel.HaPanelSettings(local=settings.peer, peer=settings.local, cluster=settings.cluster)
+    )
+    response = admin_client.post(
+        "/ha/import", data={"csrf_token": csrf(admin_client), "bundle": bundle}
+    )
+    assert response.status_code == 302
+    assert len(calls) == 1
 
 
 def test_device_change_survives_unreachable_peer(admin_client, panel, monkeypatch):
@@ -1201,3 +1461,48 @@ def test_docker_packaging_contains_ha_and_wires_socket_and_config(tmp_path):
     assert "--socket /run/awg-ha-panel/agent.sock" in unit
     assert "RuntimeDirectory=awg-ha-panel awg-lan-panel-ha" in unit
     assert "RuntimeDirectoryPreserve=yes" in unit
+
+
+# -------------------------------------------------- W11/W12 und Paket-Limit
+
+def test_parse_client_ip_rejects_ha_reserved_addresses(panel):
+    settings = write_sample_ha(panel)
+    for reserved in (settings.local.physical_ip, settings.peer.physical_ip,
+                     settings.cluster.vip):
+        with pytest.raises(ValueError, match="reserviert"):
+            panel.parse_client_ip(reserved)
+    # Normale Geräte bleiben erlaubt.
+    assert panel.parse_client_ip("192.168.10.92") == "192.168.10.92"
+
+
+def test_parse_client_ip_rejects_lan_network_and_broadcast_without_allowed_net(panel):
+    # Schutz greift auch ohne PANEL_ALLOWED_NET (aus LAN_CIDR).
+    for bad in ("192.168.10.0", "192.168.10.255"):
+        with pytest.raises(ValueError, match="Netzwerk- und Broadcast"):
+            panel.parse_client_ip(bad)
+
+
+def test_client_config_shows_vip_as_gateway_in_ha_mode(admin_client, panel, monkeypatch):
+    settings = write_sample_ha(panel)
+    monkeypatch.setattr(panel, "host_ip_info", lambda: ("192.168.10.97", "255.255.255.0"))
+    with panel.db() as conn:
+        conn.execute("INSERT INTO clients(ip,created_at) VALUES(?,?)", (DEVICE, "x"))
+    body = admin_client.get(f"/client/{DEVICE}").get_data(as_text=True)
+    assert settings.cluster.vip in body
+    assert "192.168.10.97" not in body
+    assert "HA-VIP" in body
+
+
+def test_parse_peer_bundle_rejects_oversized_payload(panel):
+    settings = write_sample_ha(panel)
+    valid = ha_panel.peer_bundle_json(settings)
+    blob = valid.rstrip()[:-1] + ", " + '"x": "' + "a" * ha_panel.PEER_BUNDLE_MAX_BYTES + '"}' + "\n"
+    with pytest.raises(ValidationError, match="größer"):
+        ha_panel.parse_peer_bundle(blob)
+
+
+def test_parse_peer_bundle_rejects_duplicate_keys(panel):
+    settings = write_sample_ha(panel)
+    blob = ha_panel.peer_bundle_json(settings).rstrip()[:-1] + ', "format": "awg-lan-panel-ha-peer-bundle"}\n'
+    with pytest.raises(ValidationError, match="doppelter Schlüssel"):
+        ha_panel.parse_peer_bundle(blob)
