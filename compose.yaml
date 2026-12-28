@@ -3,8 +3,8 @@ name: awg-lan-panel
 services:
   awg-lan-panel:
     # Veröffentlichtes Image von Docker Hub. Für einen eigenen Build:
-    #   docker build -t sigarov/awg-lan-panel:2.2.1 .
-    image: sigarov/awg-lan-panel:2.2.1
+    #   docker build -t sigarov/awg-lan-panel:2.2.2 .
+    image: sigarov/awg-lan-panel:2.2.2
     container_name: awg-lan-panel
     restart: unless-stopped
     init: true

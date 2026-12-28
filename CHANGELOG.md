@@ -1,6 +1,6 @@
-# Änderungen – AWG LAN Panel 2.2.1
+# Änderungen – AWG LAN Panel 2.2.2
 
-## Unveröffentlicht
+## 2.2.2 – Userspace-Tunnel, Agent-Härtung, automatischer Panel-Abgleich
 
 - **Login-Härtung:** Das `next`-Ziel nach erfolgreicher Anmeldung wird nur noch
   als lokaler Pfad akzeptiert (Backslash-, protokoll- und
@@ -55,6 +55,45 @@
   `finally`-Zweig in `keepalived.py` sind bereinigt.
 - **Tests:** Unit-Tests für alle Punkte ergänzt (A1–A3, B1, C2 sowie A4–A7,
   B2–B4 und C1/C3–C6/B5).
+- **Userspace-Tunnel ohne Start-Hang:** `awg-quick up` wird nicht mehr mit
+  abgegriffenen Pipes ausgeführt – ein Userspace-`amneziawg-go`, das die
+  Ausgabe erbt, kann den Start nicht mehr blockieren. Das Binary
+  `amneziawg-go` (aus gepinntem Quell-Tag gebaut) liegt jetzt im Image;
+  `WG_QUICK_USERSPACE_IMPLEMENTATION` wird beim Tunnelstart geprüft.
+- **Agent-Härtung:** Schreibfehler im Tick (z. B. volles `/run`-tmpfs) beenden
+  den Agenten nicht mehr; `ip`/`keepalived`-Aufrufe laufen außerhalb des
+  globalen Locks und werden bei Zeitüberschreitung samt Prozessgruppe
+  beendet. Bei einem Reload-Fehler stellt der Installer die vorherige,
+  live validierte Keepalived-Konfiguration wieder her und testet auch die
+  unveränderte Datei vor `ensure_running`. Das IPC-Verzeichnis wird explizit
+  0700 angelegt; stirbt der IPC-Server, beendet sich der Agent (systemd
+  startet neu) statt unsteuerbar weiterzulaufen.
+- **Panel-Prüfungen:** Endpoint-Ports werden auf 1–65535 begrenzt, schwache
+  Standardpasswörter beim Ändern abgelehnt, `PANEL_BIND_ADDR` steuert die
+  Lauschadresse. Die Regelprüfung liest einmal `iptables-save` statt 1+2N
+  `iptables -C`-Aufrufen (kein minutenlanges Blockieren von STATE_LOCK).
+- **HA-Dateipflege:** `role-events.jsonl` rotiert bei 1 MiB; der Agent parst
+  `node.json`/`cluster.json` nur noch bei geänderten Dateien;
+  `PROBE_RESULT_KEYS` ist eine gemeinsame Konstante.
+- **Automatischer Zwei-Panel-Abgleich:** Änderungen an der Geräteliste oder
+  der HA-Konfiguration werden der Gegen-Node über `POST /ha/sync`
+  mitgeteilt (Absender-IP + Cluster-ID geprüft, best effort). Die Gegen-Node
+  übernimmt eine neuere Geräteliste samt Regeln und Revision automatisch.
+- **VIP-Vorschläge:** Optionaler VIP-Pool (von/bis) im HA-Formular liefert
+  Auswahlvorschläge für die VIP (bisher nur Modell, jetzt angebunden).
+- **CI/Docker:** Multi-Arch-Build (amd64/arm64) mit SBOM und Provenance,
+  Smoke-Test des Images vor jedem Push, SHA-gepinnte Actions und
+  pytest-Lauf auch für Tags. Die `probe-docker`-Prüfung (Konfigtest,
+  Ein-Node- und Zwei-Node-E2E mit `auto_return` 0 **und** 1) läuft als
+  eigener CI-Job mit offline-fähigem Probe-Ziel; Harness-Basis und
+  Keepalived sind gepinnt.
+- **Doku:** Umgebungsvariablen (`AWG_LIST`, `PANEL_DATA`, `PANEL_DB`,
+  `PANEL_TUNNEL_CONF`, `PANEL_BIND_ADDR`, `WG_QUICK_USERSPACE_IMPLEMENTATION`)
+  in `.env.example` und beiden READMEs ergänzt; fester `PANEL_SECRET`
+  ausdrücklich empfohlen.
+- **Docker-Image:** `sigarov/awg-lan-panel:2.2.2` und `latest` enthalten
+  diesen Stand (amd64/arm64); Digest wird nach der Veröffentlichung
+  nachgetragen.
 
 ## 2.2.1 – Weniger CPU-Last, VM-Betrieb dokumentiert
 

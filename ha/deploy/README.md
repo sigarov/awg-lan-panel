@@ -1,6 +1,6 @@
 # Host-Agent – Betriebsnotizen
 
-**Stand (Version 2.2.1):** Der Agent ist mit Fakes und lokalen
+**Stand (Version 2.2.2):** Der Agent ist mit Fakes und lokalen
 Tests abgesichert, in einer **Docker-Probe** mit echtem Keepalived 2.2.7 in
 zwei Containern geprüft und jetzt zusätzlich auf einem **echten Ubuntu-26.04-Host
 mit echtem AmneziaWG-Tunnel** abgenommen (Keepalived 2.3.4, systemd-Unit, echter
@@ -83,7 +83,7 @@ mit echtem AmneziaWG-Tunnel** abgenommen (Keepalived 2.3.4, systemd-Unit, echter
 
 - Das Panel-Image enthält die HA-Anbindung: `Dockerfile` kopiert `ha/` mit
   (`COPY ha/ ./ha/`). Seit **2.2.0** ist sie im veröffentlichten Image
-  enthalten; aktuell ist `sigarov/awg-lan-panel:2.2.1` (und `latest`); das
+  enthalten; aktuell ist `sigarov/awg-lan-panel:2.2.2` (und `latest`); das
   ältere Image `2.1.2` hat sie noch nicht.
 - `compose.yaml` bindet zusätzlich ein:
   - `/run/awg-ha-panel:/run/awg-ha-panel` – **nur** das Socket-Verzeichnis der

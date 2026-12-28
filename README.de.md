@@ -1,5 +1,5 @@
 [![CI](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml)
-# AWG LAN Panel 2.2.1 (Deutsch)
+# AWG LAN Panel 2.2.2 (Deutsch)
 
 [English documentation](README.md) · [Quellcode](https://github.com/sigarov/awg-lan-panel) · [Änderungen](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
 
@@ -36,19 +36,19 @@ Das veröffentlichte Image liegt unter
 **[sigarov/awg-lan-panel](https://hub.docker.com/r/sigarov/awg-lan-panel)**:
 
 ```bash
-docker pull sigarov/awg-lan-panel:2.2.1
+docker pull sigarov/awg-lan-panel:2.2.2
 # oder der aktuelle Stand:
 docker pull sigarov/awg-lan-panel:latest
 ```
 
-Die feste Tag-Version `2.2.1` entspricht dem Inhalt von `latest` zum
-Veröffentlichungszeitpunkt. Die früheren Tags `1.0.0`–`2.2.0` bleiben
+Die feste Tag-Version `2.2.2` entspricht dem Inhalt von `latest` zum
+Veröffentlichungszeitpunkt. Die früheren Tags `1.0.0`–`2.2.1` bleiben
 unverändert erreichbar. Die mitgelieferte `compose.yaml` verwendet das
 Docker-Hub-Image (kein lokaler Build nötig). Wer aus dem Quellcode bauen will:
-`docker build -t sigarov/awg-lan-panel:2.2.1 .`
+`docker build -t sigarov/awg-lan-panel:2.2.2 .`
 
-Aktueller Digest von `2.2.1` und `latest`:
-`sha256:6962fe4dc037078609f755a1f2f7fbe8d4ffda9f0627c79a163f8545c3128253`.
+Aktueller Digest von `2.2.2` und `latest`: wird nach der Veröffentlichung
+nachgetragen.
 
 ## Funktionen
 
@@ -206,8 +206,10 @@ Stand der Abnahme:
   `probe-docker/` und die Unit-Tests bestehen ebenfalls.
 - Das Halteverhalten mit `auto_return=false` im realen Zwei-Node-Betrieb sowie
   Paketverlust-/Timing-Tests im realen Zwei-Node-Betrieb bleiben offen.
-- Ein automatischer Abgleich von Geräteliste/Revision zwischen zwei Panels
-  fehlt noch: Peer-Paket importieren und die Gerätelisten gleich halten.
+- Ein automatischer Abgleich der Geräteliste/Revision zwischen zwei Panels
+  erfolgt jetzt über `POST /ha/sync`: Änderungen werden der Gegen-Node
+  mitgeteilt (Absender-IP und Cluster-ID geprüft, nur neuere Revisionen
+  werden übernommen); das manuelle Peer-Paket bleibt als Fallback.
 - HA ist nur für IPv4 vorgesehen, der Agent läuft als root und verwaltet die
   komplette Keepalived-Konfigurationsdatei.
 
@@ -308,7 +310,7 @@ LAN-Ausnahme, `ip rule` und iptables-Zählerkette wurden geprüft.
   `main` und bei Pull Requests auf Python 3.12 und 3.14 aus.
 - [`Docker image`](.github/workflows/docker-image.yml) baut das
   `linux/amd64`-Image bei Pull Requests und Pushes auf `main`, ohne es zu
-  veröffentlichen. Ein Versions-Tag wie `v2.2.1` veröffentlicht den passenden
+  veröffentlichen. Ein Versions-Tag wie `v2.2.2` veröffentlicht den passenden
   Image-Tag auf Docker Hub und aktualisiert `latest` für stabile Versionen.
 - Der Docker-Workflow kann auch manuell gestartet werden. Standardmäßig baut
   er nur; mit `publish=true` und einem Docker-`tag` veröffentlicht er genau
