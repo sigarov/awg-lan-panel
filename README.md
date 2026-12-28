@@ -259,13 +259,19 @@ The optional `.env` file can override the defaults used by `compose.yaml`.
 | `SAMPLE_INTERVAL` | `30` | Seconds between counter samples |
 | `SPEED_INTERVAL` | `2` | Seconds between speed samples while the device page is open |
 | `PANEL_PORT` | `8080` | HTTP port of the panel in host networking (also used by the container healthcheck) |
+| `PANEL_BIND_ADDR` | `0.0.0.0` | Address the panel listens on (e.g. a LAN IP) |
 | `PANEL_THREADS` | `8` | Waitress threads serving HTTP requests |
 | `PANEL_LOGIN_MAX_FAILURES` | `5` | Failed logins per client IP and username before lockout |
 | `PANEL_LOGIN_LOCKOUT` | `30` | Initial lockout in seconds; doubles with each further failed attempt |
 | `PANEL_LOGIN_LOCKOUT_MAX` | `900` | Upper bound for the login lockout in seconds |
-| `PANEL_SECRET` | empty | Optional session signing key; if empty, a random key is generated on every start |
+| `PANEL_SECRET` | empty | Session signing key; set a fixed value (empty = random per start, invalidating sessions) |
 | `PANEL_COOKIE_SECURE` | `0` | Set `1` when served only via HTTPS |
 | `LOG_LEVEL` | `INFO` | Log verbosity |
+| `AWG_LIST` | `/config/clients.list` | Device list file inside the container |
+| `PANEL_DATA` | directory of `AWG_LIST` | Data directory inside the container |
+| `PANEL_DB` | `<PANEL_DATA>/panel.db` | SQLite file inside the container |
+| `PANEL_TUNNEL_CONF` | `<PANEL_DATA>/awglan.conf` | Tunnel configuration inside the container |
+| `WG_QUICK_USERSPACE_IMPLEMENTATION` | empty | Path to `amneziawg-go` (bundled at `/usr/local/bin`) for hosts without the kernel module |
 | `AWG_HA_SOCKET` | `/run/awg-ha-panel/agent.sock` | Unix socket of the HA host agent (set in compose) |
 | `AWG_HA_CONFIG_DIR` | `/config/ha` | Where the panel writes `node.json`/`cluster.json`; compose mounts it to `/etc/awg-lan-panel-ha` |
 | `AWG_HA_TIMEOUT` | `5` | Timeout in seconds for HA agent requests |

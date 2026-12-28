@@ -4,19 +4,14 @@
 Voraussetzung: Docker läuft, das Image ``awg-ha-probe:base`` existiert
 (bauen: ``docker build -t awg-ha-probe:base -f probe-docker/Dockerfile probe-docker``).
 Das Skript orchestriert die Container über die Docker-CLI und prüft die
-Rollen über ``ha.ctl status --json``.
+Rollen über ``ha.ctl status --json``. Das Probe-Ziel ist standardmäßig der
+lokale ``health``-Container (HTTP 204, kein Internet nötig).
 
-Ablauf:
-  A startet als gesunder Master mit Haltebonus (254), B ist Backup (100).
-  1. Manueller Wechsel auf A  -> B wird Master mit Haltebonus; nach Ablauf der
-     Schonfrist bleibt A Backup (auto_return=false).
-  2. Manueller Wechsel auf B  -> A wird wieder Master.
-  3. Tunnel-Route auf A kaputt -> A wird unhealthy (90), B übernimmt (254);
-     Route heilen -> A gesund (150), bleibt aber Backup, weil B hält.
-  4. Wechsel auf B -> A Master.
-  5. Container-Neustart von A -> B übernimmt; A kommt als gesunder Backup
-     zurück (Agent startet Keepalived neu, Health beginnt als UNKNOWN).
-  6. Aufräumen: Wechsel auf B -> A Master; danach Container entfernen.
+Zwei Modi über ``AUTO_RETURN=0|1`` (Standard 0):
+- ``0``: A hält als Master mit Haltebonus 254; nach Wechsel/Ausfall bleibt
+  der Übernehmer Master, A kommt nur als Backup zurück.
+- ``1``: Kein Haltebonus; ein wieder gesunder A (150) übernimmt per
+  Preemption automatisch zurück.
 
 Mit ``--keep`` bleiben die Container am Ende stehen.
 """
@@ -25,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -34,6 +30,9 @@ HERE = Path(__file__).resolve().parent
 COMPOSE = ["docker", "compose", "-f", str(HERE / "compose.yaml")]
 CONTAINERS = {"a": "awg-ha-probe-a", "b": "awg-ha-probe-b"}
 VIP = "10.77.0.100"
+TUNNEL_GATEWAY = "10.88.0.1"
+TUNNEL_IPS = {"a": "10.88.0.11", "b": "10.88.0.12"}
+AUTO_RETURN = os.environ.get("AUTO_RETURN", "0") == "1"
 
 
 class ProbeFailure(RuntimeError):
@@ -68,11 +67,20 @@ def status(role: str) -> dict:
 
 
 def master_held(node: dict) -> bool:
+    """Master mit Haltebonus (nur auto_return=false)."""
     return (
         node["display_role"] == "MASTER"
         and node["health"]["state"] == "healthy"
         and node["priority"]["hold_active"] is True
         and node["priority"]["effective"] == 254
+    )
+
+
+def master_eff(node: dict, effective: int) -> bool:
+    return (
+        node["display_role"] == "MASTER"
+        and node["health"]["state"] == "healthy"
+        and node["priority"]["effective"] == effective
     )
 
 
@@ -95,11 +103,20 @@ def wait_for(description: str, predicate, *, timeout: float = 30.0, interval: fl
     raise ProbeFailure(f"Zeitüberschreitung: {description} (letzter Fehler: {last})")
 
 
+def interface_with_ip(role: str, wanted_ip: str) -> str:
+    out = exec_in(role, ["sh", "-c", "ip -4 -o addr show"])
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[2] == "inet" and parts[3].split("/", 1)[0] == wanted_ip:
+            return parts[1].split("@", 1)[0]
+    raise ProbeFailure(f"Interface mit {wanted_ip} auf {role} nicht gefunden")
+
+
 def vip_owner() -> str | None:
     owners = []
     for role in ("a", "b"):
-        out = exec_in(role, ["sh", "-c", "ip -4 -o addr show dev eth0"])
-        if f"{VIP}/" in out:
+        out = exec_in(role, ["sh", "-c", "ip -4 -o addr show"])
+        if any(f"inet {VIP}/" in line for line in out.splitlines()):
             owners.append(role)
     if len(owners) == 1:
         return owners[0]
@@ -138,7 +155,6 @@ def main() -> int:
     print("Starte frische Test-Container ...")
     docker([*COMPOSE[1:], "down", "--remove-orphans"], check=False)
     docker([*COMPOSE[1:], "up", "-d"])
-    success = False
     try:
         wait_for(
             "beide Agenten antworten auf der Kommando-API",
@@ -147,69 +163,99 @@ def main() -> int:
         print("Schritt 0: beide Nodes aktivieren")
         ctl("a", "enable")
         ctl("b", "enable")
-        wait_for("A ist gesunder Master mit Haltebonus 254, B gesunder Backup",
-                 lambda: master_held(status("a")) and backup_healthy(status("b")))
+        if AUTO_RETURN:
+            wait_for("A ist gesunder Master (150, kein Haltebonus), B gesunder Backup",
+                     lambda: master_eff(status("a"), 150) and backup_healthy(status("b")))
+        else:
+            wait_for("A ist gesunder Master mit Haltebonus 254, B gesunder Backup",
+                     lambda: master_held(status("a")) and backup_healthy(status("b")))
         expect_vip("a")
         print_pair("    ")
 
         print("Schritt 1: manueller Wechsel auf A")
         ctl("a", "switch")
-        wait_for("B wird Master mit Haltebonus, A ist YIELDING",
-                 lambda: master_held(status("b")) and status("a")["display_role"] == "YIELDING")
-        wait_for("A läuft nach Ablauf der Schonfrist als Backup weiter (auto_return=false)",
-                 lambda: status("a")["display_role"] == "BACKUP"
-                 and status("a")["operating"] == "RUNNING"
-                 and status("a")["health"]["state"] == "healthy"
-                 and master_held(status("b")), timeout=40)
-        time.sleep(2)
-        assert status("a")["display_role"] == "BACKUP", "A darf ohne auto_return nicht zurückkehren"
-        expect_vip("b")
+        wait_for("B wird Master, A ist YIELDING",
+                 lambda: (master_eff(status("b"), 100) if AUTO_RETURN else master_held(status("b")))
+                 and status("a")["display_role"] == "YIELDING")
+        if AUTO_RETURN:
+            wait_for("A kehrt nach Ablauf der Schonfrist als Master zurück (Preemption)",
+                     lambda: master_eff(status("a"), 150)
+                     and status("b")["display_role"] == "BACKUP", timeout=40)
+            expect_vip("a")
+        else:
+            wait_for("A läuft nach Ablauf der Schonfrist als Backup weiter (auto_return=false)",
+                     lambda: status("a")["display_role"] == "BACKUP"
+                     and status("a")["operating"] == "RUNNING"
+                     and status("a")["health"]["state"] == "healthy"
+                     and master_held(status("b")), timeout=40)
+            time.sleep(2)
+            assert status("a")["display_role"] == "BACKUP", "A darf ohne auto_return nicht zurückkehren"
+            expect_vip("b")
         print_pair("    ")
 
-        print("Schritt 2: manueller Wechsel auf B zurück zu A")
-        ctl("b", "switch")
-        wait_for("A wird wieder Master mit Haltebonus, B wird Backup",
-                 lambda: master_held(status("a")) and status("b")["display_role"] == "BACKUP")
-        expect_vip("a")
+        if not AUTO_RETURN:
+            print("Schritt 2: manueller Wechsel auf B zurück zu A")
+            ctl("b", "switch")
+            wait_for("A wird wieder Master mit Haltebonus, B wird Backup",
+                     lambda: master_held(status("a")) and status("b")["display_role"] == "BACKUP")
+            expect_vip("a")
 
         print("Schritt 3: Tunnel-Route auf A unterbrechen")
         exec_in("a", ["ip", "route", "replace", "unreachable", "default", "table", "100"])
-        wait_for("A erkennt den Tunnelausfall; B übernimmt mit Haltebonus",
+        wait_for("A erkennt den Tunnelausfall; B übernimmt",
                  lambda: status("a")["health"]["state"] == "unhealthy"
-                 and master_held(status("b")), timeout=30)
+                 and (master_eff(status("b"), 100) if AUTO_RETURN else master_held(status("b"))),
+                 timeout=30)
         print_pair("    ")
         expect_vip("b")
         print("    Route heilen ...")
-        exec_in("a", ["ip", "route", "replace", "default", "via", "10.88.0.1", "dev", "eth1", "table", "100"])
-        wait_for("A ist wieder gesund (150), bleibt aber Backup, weil B mit 254 hält",
-                 lambda: status("a")["health"]["state"] == "healthy"
-                 and status("a")["display_role"] == "BACKUP"
-                 and status("a")["priority"]["effective"] == 150
-                 and master_held(status("b")), timeout=30)
+        tunnel_a = interface_with_ip("a", TUNNEL_IPS["a"])
+        exec_in("a", ["ip", "route", "replace", "default", "via", TUNNEL_GATEWAY,
+                      "dev", tunnel_a, "table", "100"])
+        if AUTO_RETURN:
+            wait_for("A wird wieder gesund und kehrt als Master zurück (Preemption)",
+                     lambda: status("a")["health"]["state"] == "healthy"
+                     and master_eff(status("a"), 150)
+                     and status("b")["display_role"] == "BACKUP", timeout=30)
+            expect_vip("a")
+        else:
+            wait_for("A ist wieder gesund (150), bleibt aber Backup, weil B mit 254 hält",
+                     lambda: status("a")["health"]["state"] == "healthy"
+                     and status("a")["display_role"] == "BACKUP"
+                     and status("a")["priority"]["effective"] == 150
+                     and master_held(status("b")), timeout=30)
         print_pair("    ")
 
-        print("Schritt 4: Wechsel auf B -> A Master")
-        ctl("b", "switch")
-        wait_for("A ist wieder Master mit Haltebonus",
-                 lambda: master_held(status("a")) and status("b")["display_role"] == "BACKUP")
-        expect_vip("a")
+        if not AUTO_RETURN:
+            print("Schritt 4: Wechsel auf B -> A Master")
+            ctl("b", "switch")
+            wait_for("A ist wieder Master mit Haltebonus",
+                     lambda: master_held(status("a")) and status("b")["display_role"] == "BACKUP")
+            expect_vip("a")
 
         print("Schritt 5: Container-Neustart von A (Persistenz + Keepalived-Start)")
         docker(["restart", CONTAINERS["a"]], timeout=90)
-        wait_for("B übernimmt; A kommt gesund als Backup zurück (B hält mit Haltebonus)",
-                 lambda: master_held(status("b"))
-                 and status("a")["display_role"] == "BACKUP"
-                 and status("a")["health"]["state"] == "healthy"
-                 and status("a")["priority"]["effective"] == 150, timeout=60)
-        expect_vip("b")
+        if AUTO_RETURN:
+            wait_for("A kehrt gesund als Master zurück (Preemption nach B-Übernahme)",
+                     lambda: status("a")["display_role"] == "MASTER"
+                     and status("a")["health"]["state"] == "healthy"
+                     and status("a")["priority"]["effective"] == 150, timeout=60)
+            expect_vip("a")
+        else:
+            wait_for("B übernimmt; A kommt gesund als Backup zurück (B hält mit Haltebonus)",
+                     lambda: master_held(status("b"))
+                     and status("a")["display_role"] == "BACKUP"
+                     and status("a")["health"]["state"] == "healthy"
+                     and status("a")["priority"]["effective"] == 150, timeout=60)
+            expect_vip("b")
         print_pair("    ")
 
-        print("Schritt 6: Wechsel auf B -> A Master (für den Endzustand)")
-        ctl("b", "switch")
-        wait_for("A ist Master mit Haltebonus, B Backup",
-                 lambda: master_held(status("a")) and status("b")["display_role"] == "BACKUP")
-        expect_vip("a")
-        success = True
+        if not AUTO_RETURN:
+            print("Schritt 6: Wechsel auf B -> A Master (für den Endzustand)")
+            ctl("b", "switch")
+            wait_for("A ist Master mit Haltebonus, B Backup",
+                     lambda: master_held(status("a")) and status("b")["display_role"] == "BACKUP")
+            expect_vip("a")
         print("\nE2E-PROBE OK")
         return 0
     except ProbeFailure as exc:
@@ -219,10 +265,10 @@ def main() -> int:
             print(f"--- logs {role} ---\n{log.stdout}{log.stderr}", file=sys.stderr)
         return 1
     finally:
-        if success and not args.keep:
+        if not args.keep:
             print("Räume Test-Container ab ...")
             docker([*COMPOSE[1:], "down", "--remove-orphans"], check=False)
-        elif args.keep:
+        else:
             print("Container bleiben auf Wunsch stehen (--keep).")
 
 

@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*.*.*"]
   pull_request:
   workflow_dispatch:
 
@@ -20,12 +21,12 @@ jobs:
         python-version: ["3.12", "3.14"]
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -36,3 +37,31 @@ jobs:
 
       - name: Run test suite
         run: python -m pytest -q
+
+  probe:
+    name: E2E probe (Keepalived, offline, auto_return 0+1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build probe image
+        run: docker build -t awg-ha-probe:base -f probe-docker/Dockerfile probe-docker
+
+      - name: POSIX unit tests inside the probe image
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo awg-ha-probe:base python3 -m pytest -q tests_ha
+
+      - name: Keepalived config test
+        run: docker run --rm --cap-add NET_ADMIN --cap-add NET_RAW -v "$PWD:/repo:ro" -w /repo awg-ha-probe:base python3 /repo/probe-docker/config_test.py
+
+      - name: Single-node Keepalived probe
+        run: docker run --rm --cap-add NET_ADMIN --cap-add NET_RAW -v "$PWD:/repo:ro" -w /repo awg-ha-probe:base python3 /repo/probe-docker/single_node_probe.py
+
+      - name: Two-node E2E (auto_return=false)
+        run: AUTO_RETURN=0 python3 probe-docker/run_e2e.py
+
+      - name: Two-node E2E (auto_return=true)
+        run: AUTO_RETURN=1 python3 probe-docker/run_e2e.py

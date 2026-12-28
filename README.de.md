@@ -228,13 +228,19 @@ Die mitgelieferte `.env.example` dokumentiert die wichtigsten Werte; eine
 | `SAMPLE_INTERVAL` | `30` | Sekunden zwischen Zählerproben |
 | `SPEED_INTERVAL` | `2` | Sekunden zwischen Geschwindigkeitsproben (Mbit/s), nur bei geöffneter Geräteseite |
 | `PANEL_PORT` | `8080` | HTTP-Port des Panels im Host-Netz (auch für den Container-Healthcheck) |
+| `PANEL_BIND_ADDR` | `0.0.0.0` | Adresse, an der das Panel lauscht (z. B. LAN-IP) |
 | `PANEL_THREADS` | `8` | Waitress-Threads für HTTP-Anfragen |
 | `PANEL_LOGIN_MAX_FAILURES` | `5` | Fehlversuche pro Client-IP und Benutzername bis zur Login-Sperre |
 | `PANEL_LOGIN_LOCKOUT` | `30` | Erste Sperrzeit in Sekunden; verdoppelt sich je weiterem Fehlversuch |
 | `PANEL_LOGIN_LOCKOUT_MAX` | `900` | Obergrenze der Login-Sperre in Sekunden |
-| `PANEL_SECRET` | leer | optionaler Session-Schlüssel; leer = zufällig je Start |
+| `PANEL_SECRET` | leer | Session-Schlüssel; fester Wert empfohlen (leer = zufällig je Start, Sessions werden dann ungültig) |
 | `PANEL_COOKIE_SECURE` | `0` | `1` hinter HTTPS-Proxy |
 | `LOG_LEVEL` | `INFO` | Logstufe |
+| `AWG_LIST` | `/config/clients.list` | Geräteliste im Container |
+| `PANEL_DATA` | Verzeichnis von `AWG_LIST` | Datenverzeichnis im Container |
+| `PANEL_DB` | `<PANEL_DATA>/panel.db` | SQLite-Datei im Container |
+| `PANEL_TUNNEL_CONF` | `<PANEL_DATA>/awglan.conf` | Tunnelkonfiguration im Container |
+| `WG_QUICK_USERSPACE_IMPLEMENTATION` | leer | Pfad zu `amneziawg-go` (liegt im Image unter `/usr/local/bin`) für Hosts ohne Kernelmodul |
 | `AWG_HA_SOCKET` | `/run/awg-ha-panel/agent.sock` | Unix-Socket des HA-Host-Agenten (in Compose gesetzt) |
 | `AWG_HA_CONFIG_DIR` | `/config/ha` | Ziel für `node.json`/`cluster.json`; Compose bindet es auf `/etc/awg-lan-panel-ha` |
 | `AWG_HA_TIMEOUT` | `5` | Zeitlimit in Sekunden für HA-Agent-Aufrufe |

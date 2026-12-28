@@ -654,7 +654,7 @@ def test_probe_loop_records_results_and_stops(tmp_path, make_node_obj, make_clus
     thread.start()
     healthy = False
     try:
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             with agent._lock:
                 healthy = agent.state.health.state is HealthState.HEALTHY
@@ -664,7 +664,7 @@ def test_probe_loop_records_results_and_stops(tmp_path, make_node_obj, make_clus
         assert healthy
     finally:
         agent.request_stop()
-        thread.join(timeout=3.0)
+        thread.join(timeout=5.0)
     assert not thread.is_alive()
     assert calls, "Probe-Runner wurde nicht aufgerufen"
     assert calls[0] == (

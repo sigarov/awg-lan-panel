@@ -31,6 +31,7 @@ services:
       PANEL_DATA: /config
       PANEL_TUNNEL_CONF: /config/awglan.conf
       # Zugriffsschutz gilt für das lokale LAN; Anmeldung: admin/admin.
+      # FESTEN Wert setzen, sonst werden Sessions bei jedem Containerstart ungültig.
       PANEL_SECRET: ${PANEL_SECRET:-}
       PANEL_COOKIE_SECURE: ${PANEL_COOKIE_SECURE:-0}
       PANEL_ALLOWED_NET: ${PANEL_ALLOWED_NET:-}
@@ -39,6 +40,7 @@ services:
       SAMPLE_INTERVAL: ${SAMPLE_INTERVAL:-30}
       SPEED_INTERVAL: ${SPEED_INTERVAL:-2}
       PANEL_PORT: ${PANEL_PORT:-8080}
+      PANEL_BIND_ADDR: ${PANEL_BIND_ADDR:-}
       PANEL_THREADS: ${PANEL_THREADS:-8}
       PANEL_LOGIN_MAX_FAILURES: ${PANEL_LOGIN_MAX_FAILURES:-5}
       PANEL_LOGIN_LOCKOUT: ${PANEL_LOGIN_LOCKOUT:-30}

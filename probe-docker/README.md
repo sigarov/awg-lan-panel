@@ -1,9 +1,13 @@
 # Docker-Probe für den HA-Host-Agenten
 
 **Nur Testpfad.** Diese Probe lief in Docker Desktop (WSL2, Linux 5.15) mit
-Debian 12, Keepalived **2.2.7**, iproute2 6.1.0 und Python 3.11.2. Sie hat
-keine vorhandenen Images überschrieben und nichts am Original-Repo geändert.
-Das Test-Image heißt `awg-ha-probe:base` (lokal, austauschbar).
+Debian 12, Keepalived **2.2.7** (gepinnt), iproute2 6.1.0 und Python 3.11.2.
+Sie hat keine vorhandenen Images überschrieben und nichts am Original-Repo
+geändert. Das Test-Image heißt `awg-ha-probe:base` (lokal, austauschbar).
+Seit der achtundzwanzigsten Sitzung läuft die komplette Probe (Konfigtest,
+Ein-Node- und Zwei-Node-E2E mit `auto_return` 0 **und** 1) auch als
+CI-Job `probe` in `.github/workflows/tests.yml` – mit dem lokalen
+`health`-Container als Probe-Ziel, also ohne Internetzugriff.
 
 Die Probe ersetzt die echte Zielumgebung nicht (siehe Grenzen unten), belegt
 aber erstmals auf echtem Linux mit echtem Keepalived: Generator-Syntax,
@@ -56,12 +60,18 @@ docker run --rm --cap-add NET_ADMIN --cap-add NET_RAW -v "${PWD}:/repo:ro" -w /r
 
 # 4) Zwei-Node-E2E (startet/entfernt die Container selbst; Dauer ca. 1,5–2 min)
 python probe-docker/run_e2e.py
-#   -> E2E-PROBE OK
+#   -> E2E-PROBE OK  (auto_return=false)
+AUTO_RETURN=1 python probe-docker/run_e2e.py
+#   -> E2E-PROBE OK  (auto_return=true, Preemption-Pfad)
 
 # Container zum Debuggen stehen lassen:
 python probe-docker/run_e2e.py --keep
 docker compose -f probe-docker/compose.yaml down
 ```
+
+Das Probe-Ziel ist standardmäßig der lokale `health`-Container
+(`http://10.88.0.9:8000/generate_204`, HTTP 204); mit
+`PROBE_URL=…` lässt sich weiterhin ein externes Ziel setzen.
 
 Der E2E-Lauf braucht die Docker-CLI auf dem Host. Der Socket der Agenten liegt
 im Container unter `/tmp/awg-ha-probe/<role>/run/agent.sock`; bedient wird mit

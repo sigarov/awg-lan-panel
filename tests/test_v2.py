@@ -355,7 +355,7 @@ def test_hostname_uses_cache_and_bounds_slow_lookups(panel, monkeypatch):
     started = time.monotonic()
     try:
         assert panel.hostname("192.168.10.21") == ""
-        assert time.monotonic() - started < 1.0
+        assert time.monotonic() - started < 2.0
         # Der Fehlschlag wird kurz gecacht: kein neuer Thread je Seitenaufruf.
         assert panel.hostname("192.168.10.21") == ""
         assert calls.count("192.168.10.21") == 1

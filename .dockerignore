@@ -23,5 +23,7 @@ __pycache__/
 **/*.py[cod]
 .pytest_cache/
 tests/
+tests_ha/
+probe-docker/
 examples/
 *.md

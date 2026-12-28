@@ -11,6 +11,18 @@ x-node: &node
   restart: "no"
 
 services:
+  health:
+    image: awg-ha-probe:base
+    container_name: awg-ha-probe-health
+    restart: "no"
+    volumes:
+      - ..:/repo:ro
+    working_dir: /repo
+    command: ["python3", "/repo/probe-docker/health_server.py"]
+    networks:
+      wan:
+        ipv4_address: 10.88.0.9
+
   node-a:
     <<: *node
     container_name: awg-ha-probe-a
@@ -23,8 +35,8 @@ services:
       TUNNEL_GATEWAY: 10.88.0.1
       LAN_CIDR: 10.77.0.0/24
       VIP: 10.77.0.100
-      AUTO_RETURN: "0"
-      PROBE_URL: https://www.google.com/generate_204
+      AUTO_RETURN: "${AUTO_RETURN:-0}"
+      PROBE_URL: ${PROBE_URL:-http://10.88.0.9:8000/generate_204}
       SWITCH_HOLD_SECONDS: "15"
     command: ["python3", "/repo/probe-docker/container_main.py"]
     networks:
@@ -45,8 +57,8 @@ services:
       TUNNEL_GATEWAY: 10.88.0.1
       LAN_CIDR: 10.77.0.0/24
       VIP: 10.77.0.100
-      AUTO_RETURN: "0"
-      PROBE_URL: https://www.google.com/generate_204
+      AUTO_RETURN: "${AUTO_RETURN:-0}"
+      PROBE_URL: ${PROBE_URL:-http://10.88.0.9:8000/generate_204}
       SWITCH_HOLD_SECONDS: "15"
     command: ["python3", "/repo/probe-docker/container_main.py"]
     networks:

@@ -29,16 +29,27 @@ from ha.keepalived import read_role_events  # noqa: E402
 from ha.state import VrrpRole  # noqa: E402
 
 RUNTIME = Path("/tmp/awg-ha-probe/single")
-LAN_IF = "eth0"
+
+
+def primary_interface() -> str:
+    """Erstes Nicht-Loopback-Interface mit IPv4 (statt hartem eth0)."""
+    completed = subprocess.run(
+        ["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, check=False
+    )
+    for line in completed.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[2] == "inet" and not parts[1].startswith("lo"):
+            return parts[1].split("@", 1)[0]
+    return "eth0"
 
 
 def track(name: str, value: int) -> None:
     (RUNTIME / f"{name}.track").write_text(f"{value}\n", encoding="ascii")
 
 
-def vip_present(vip: str) -> bool:
+def vip_present(vip: str, lan_if: str) -> bool:
     completed = subprocess.run(
-        ["ip", "-4", "-o", "addr", "show", "dev", LAN_IF],
+        ["ip", "-4", "-o", "addr", "show", "dev", lan_if],
         capture_output=True, text=True, check=False,
     )
     return f"{vip}/" in completed.stdout
@@ -62,9 +73,10 @@ def main() -> int:
 
     shutil.rmtree(RUNTIME, ignore_errors=True)
     RUNTIME.mkdir(parents=True)
+    lan_if = primary_interface()
     node = build_node(
         node_id=NODE_A_ID, physical_ip="10.77.0.11", peer_ip="10.77.0.12",
-        peer_node_id=NODE_B_ID, lan_interface=LAN_IF, tunnel_interface="tun0",
+        peer_node_id=NODE_B_ID, lan_interface=lan_if, tunnel_interface="tun0",
     )
     cluster = build_cluster(auto_return=False)  # Generatorgewicht für Hold ist 104
     config = RUNTIME / "keepalived.conf"
@@ -97,7 +109,7 @@ def main() -> int:
             print("1) MASTER-Ereignis:", None if event is None else (event.role.value, event.priority), seen)
             if event is None:
                 failures.append("kein MASTER-Ereignis nach Start")
-            if not vip_present(cluster.vip):
+            if not vip_present(cluster.vip, lan_if):
                 failures.append("VIP fehlt nach MASTER")
             first_priority = None if event is None else event.priority
 
@@ -107,7 +119,7 @@ def main() -> int:
             if event is None:
                 failures.append("kein FAULT-Ereignis nach inhibit=1")
             time.sleep(0.3)
-            if vip_present(cluster.vip):
+            if vip_present(cluster.vip, lan_if):
                 failures.append("VIP noch vorhanden nach FAULT")
 
             track("inhibit", 0)
@@ -151,7 +163,7 @@ def main() -> int:
                 process.kill()
                 failures.append("keepalived reagierte nicht auf SIGTERM")
             time.sleep(0.3)
-            if vip_present(cluster.vip):
+            if vip_present(cluster.vip, lan_if):
                 failures.append("VIP nach Beenden noch vorhanden")
         finally:
             if process.poll() is None:
