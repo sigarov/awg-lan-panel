@@ -218,7 +218,7 @@ def main() -> int:
         # Das offline Probe-Ziel liegt im WAN-Subnetz; damit der Ausfall
         # unabhängig vom fwmark-Pfad wirkt, wird das Ziel zusätzlich direkt
         # geblackholed (nur im Netz-Namespace von A).
-        exec_in("a", ["ip", "route", "replace", "blackhole", HEALTH_IP, "32"])
+        exec_in("a", ["ip", "route", "replace", "blackhole", f"{HEALTH_IP}/32"])
         wait_for("A erkennt den Tunnelausfall; B übernimmt",
                  lambda: status("a")["health"]["state"] == "unhealthy"
                  and (master_eff(status("b"), 100) if AUTO_RETURN else master_held(status("b"))),
@@ -227,7 +227,7 @@ def main() -> int:
         expect_vip("b")
         print("    Route heilen ...")
         tunnel_a = interface_with_ip("a", TUNNEL_IPS["a"])
-        exec_in("a", ["ip", "route", "del", "blackhole", HEALTH_IP, "32"])
+        exec_in("a", ["ip", "route", "del", "blackhole", f"{HEALTH_IP}/32"])
         exec_in("a", ["ip", "route", "replace", "default", "via", TUNNEL_GATEWAY,
                       "dev", tunnel_a, "table", "100"])
         if AUTO_RETURN:
