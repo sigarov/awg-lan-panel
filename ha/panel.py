@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent import ConfigError, load_config_files
+from .common import strict_object
 from .fileutil import atomic_write_text
 from .model import (
     ClusterConfig,
@@ -38,6 +39,7 @@ from .model import (
 SETTINGS_SCHEMA = 1
 PEER_BUNDLE_FORMAT = "awg-lan-panel-ha-peer-bundle"
 PEER_BUNDLE_VERSION = 1
+PEER_BUNDLE_MAX_BYTES = 1_048_576
 CONFIG_FILE_MODE = 0o644
 
 _PEER_BUNDLE_KEYS = {"format", "version", "local", "peer", "cluster"}
@@ -458,8 +460,16 @@ def parse_peer_bundle(raw: str | bytes | Mapping[str, Any]) -> HaPanelSettings:
     if isinstance(raw, (str, bytes)):
         try:
             if isinstance(raw, bytes):
+                if len(raw) > PEER_BUNDLE_MAX_BYTES:
+                    raise ValidationError(
+                        f"Peer-Paket: größer als {PEER_BUNDLE_MAX_BYTES} Bytes."
+                    )
                 raw = raw.decode("utf-8")
-            data = json.loads(raw)
+            if len(raw) > PEER_BUNDLE_MAX_BYTES:
+                raise ValidationError(
+                    f"Peer-Paket: größer als {PEER_BUNDLE_MAX_BYTES} Bytes."
+                )
+            data = json.loads(raw, object_pairs_hook=strict_object)
         except (ValueError, TypeError, UnicodeDecodeError) as exc:
             raise ValidationError(f"Peer-Paket: ungültiges JSON: {exc}") from None
     else:

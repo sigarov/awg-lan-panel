@@ -20,12 +20,18 @@ endet er mit einem Fehlercode; Keepalived wertet das nicht als Zustandsfehler.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 from collections.abc import Sequence
 
 from .keepalived import INSTANCE_NAME, RoleEvent, append_role_event
 from .state import VrrpRole
+
+# Wie in der generierten Keepalived-Konfiguration erlaubt (siehe
+# _INSTANCE_RE in ha.keepalived): sonst landet ein ungültiger Wert im Event
+# und der Agent verwirft den Rollenwechsel still.
+INSTANCE_RE = re.compile(r"[A-Za-z0-9_]{1,32}\Z")
 
 ROLE_BY_STATE = {
     "MASTER": VrrpRole.MASTER,
@@ -62,6 +68,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     role = parse_role_call([args.role] if args.role else [], extra)
     if role is None:
         print("ha.notify: kein VRRP-Zustand in den Argumenten gefunden.", file=sys.stderr)
+        return 2
+    if not INSTANCE_RE.fullmatch(args.instance):
+        print(f"ha.notify: ungültiger Instanzname {args.instance!r}.", file=sys.stderr)
         return 2
     priority = args.priority
     if priority is None:

@@ -73,6 +73,10 @@ DEFAULT_RELOAD_COMMAND = ("systemctl", "reload-or-restart", "keepalived")
 TICK_SECONDS = 0.2
 RETRY_SECONDS = 5.0
 ERROR_MESSAGE_LIMIT = MAX_ERROR_LENGTH
+# state.json wird höchstens in diesem Abstand wegen einer Probe-Runde neu
+# geschrieben (Admin-/Rollenänderungen werden sofort persistiert); das
+# schont tmpfs und Flash-Speicher bei 1-s-Proben.
+STATE_WRITE_INTERVAL = 5.0
 
 
 class ConfigError(RuntimeError):
@@ -144,27 +148,51 @@ def load_config_files(config_dir: Path | str) -> tuple[NodeConfig, ClusterConfig
     return node, cluster
 
 
-def _config_files_stat(config_dir: Path | str) -> tuple[tuple[int, int], ...]:
-    """(mtime_ns, Größe) von node.json/cluster.json – billiger Änderungs-Guard."""
+def _config_files_stat(config_dir: Path | str) -> tuple[tuple[int, int, int], ...]:
+    """(mtime_ns, Größe, inode) von node.json/cluster.json – billiger Änderungs-Guard.
+
+    ``st_ino`` fängt Ersetzungen mit identischer mtime+Größe (Backup-Restore,
+    ``cp -p``); ohne ihn würde eine solche neue Konfiguration nie übernommen.
+    """
     directory = Path(config_dir)
-    result: list[tuple[int, int]] = []
+    result: list[tuple[int, int, int]] = []
     for name in ("node.json", "cluster.json"):
         try:
             info = (directory / name).stat()
         except OSError:
-            result.append((-1, -1))
+            result.append((-1, -1, -1))
             continue
         mtime_ns = getattr(info, "st_mtime_ns", None)
         if mtime_ns is None:
             mtime_ns = int(info.st_mtime) * 1_000_000_000
-        result.append((int(mtime_ns), int(info.st_size)))
+        inode = getattr(info, "st_ino", -1)
+        result.append((int(mtime_ns), int(info.st_size), int(inode)))
     return tuple(result)
 
 
+def _probe_signature(cluster: ClusterConfig) -> tuple:
+    """Felder, die einen Health-Reset rechtfertigen (Probe-relevant)."""
+    return (
+        tuple((target.url, target.expect_contains) for target in cluster.probe_targets),
+        cluster.probe_interval,
+        cluster.probe_timeout,
+        cluster.probe_fall,
+        cluster.probe_rise,
+    )
+
+
 def _apply_identity(
-    state: AgentState, node: NodeConfig, cluster: ClusterConfig
+    state: AgentState,
+    node: NodeConfig,
+    cluster: ClusterConfig,
+    previous_cluster: ClusterConfig | None = None,
 ) -> tuple[AgentState, bool]:
-    """Bindet den Zustand an Node und Cluster; fremde Identität beginnt neu."""
+    """Bindet den Zustand an Node und Cluster; fremde Identität beginnt neu.
+
+    Eine neue Revision setzt Health nur zurück, wenn probe-relevante Felder
+    sich geändert haben – reine Geräteliste-/VIP-Änderungen dürfen einen
+    gesunden Master nicht ohne Ausfallgrund zur Übergabe zwingen.
+    """
     if state.node_id is not None and (
         state.node_id != node.node_id or state.cluster_id != cluster.cluster_id
     ):
@@ -177,8 +205,11 @@ def _apply_identity(
         state.cluster_id = cluster.cluster_id
         changed = True
     if state.cluster_revision != cluster.revision:
-        if state.cluster_revision is not None:
-            # Neue Cluster-Revision: Probe-Ziele/Hysterese neu bewerten.
+        if state.cluster_revision is not None and (
+            previous_cluster is None
+            or _probe_signature(previous_cluster) != _probe_signature(cluster)
+        ):
+            # Probe-Ziele/Hysterese neu bewerten.
             state.health.reset()
             state.last_probe = None
         state.cluster_revision = cluster.revision
@@ -235,6 +266,11 @@ class Agent:
         self._now = now
         self._monotonic = monotonic
         self._lock = threading.RLock()
+        # Serialisiert alle KeepalivedInstaller.apply()-Aufrufe (Tick-Retry,
+        # Kommando-API), damit Kandidat-/Backup-Dateien und der applied-Digest
+        # nicht parallel auseinanderlaufen.
+        self._ka_lock = threading.Lock()
+        self._last_state_write = float("-inf")
         self._stop = threading.Event()
         self._probe_wake = threading.Event()
         self._probe_thread: threading.Thread | None = None
@@ -256,8 +292,11 @@ class Agent:
     # ------------------------------------------------------------------
     # Zustand, Track-Dateien, Fehlerbehandlung
 
-    def _save(self) -> None:
+    def _save(self, *, force: bool = False) -> None:
+        if not force and self._monotonic() - self._last_state_write < STATE_WRITE_INTERVAL:
+            return
         self.store.save(self.state)
+        self._last_state_write = self._monotonic()
 
     def _sync_tracks(self, now: float) -> bool:
         values = compute_track_values(
@@ -271,22 +310,28 @@ class Agent:
         return self.tracks.write(values)
 
     def _try_keepalived(self) -> bool:
-        try:
-            text = render_keepalived_config(
-                self.cluster,
-                self.node,
-                runtime_dir=self.paths.runtime_dir,
-                python=self.settings.python,
-                package_root=self.settings.package_root,
-            )
-            self.installer.apply(
-                text, ensure_running=self._ensure_keepalived_running
-            )
-        except Exception as exc:  # Adapter darf den Agenten nie beenden
-            self.last_errors["keepalived"] = _short(str(exc))
-            self._retry_at["keepalived"] = self._monotonic() + RETRY_SECONDS
-            log.warning("Keepalived-Konfiguration nicht angewendet: %s", exc)
-            return False
+        # Konfiguration als konsistenter Schnappschuss lesen und das Anwenden
+        # über das Installer-Lock serialisieren (parallel zum Kommando-API
+        # und Tick; niemals unter dem Haupt-Lock, damit Probe und IPC laufen).
+        with self._lock:
+            node, cluster = self.node, self.cluster
+        with self._ka_lock:
+            try:
+                text = render_keepalived_config(
+                    cluster,
+                    node,
+                    runtime_dir=self.paths.runtime_dir,
+                    python=self.settings.python,
+                    package_root=self.settings.package_root,
+                )
+                self.installer.apply(
+                    text, ensure_running=self._ensure_keepalived_running
+                )
+            except Exception as exc:  # Adapter darf den Agenten nie beenden
+                self.last_errors["keepalived"] = _short(str(exc))
+                self._retry_at["keepalived"] = self._monotonic() + RETRY_SECONDS
+                log.warning("Keepalived-Konfiguration nicht angewendet: %s", exc)
+                return False
         self.last_errors["keepalived"] = None
         self._retry_at["keepalived"] = 0.0
         self._ensure_keepalived_running = False
@@ -304,7 +349,7 @@ class Agent:
         self._retry_at["routing"] = 0.0
         return True
 
-    def _sync_state_safely(self, now: float, *, save: bool) -> None:
+    def _sync_state_safely(self, now: float, *, save: bool, force: bool = False) -> None:
         """Track-Dateien (und ggf. Zustand) schreiben, ohne den Agenten zu beenden.
 
         Ein volles tmpfs (``/run``) oder ein anderer Schreibfehler darf den
@@ -314,7 +359,7 @@ class Agent:
         try:
             self._sync_tracks(now)
             if save:
-                self._save()
+                self._save(force=force)
         except Exception as exc:
             log.warning("Zustand/Track-Dateien nicht geschrieben: %s", _short(str(exc)))
 
@@ -333,14 +378,15 @@ class Agent:
             ensure_directory(self.paths.runtime_dir)
             self.state.admin.expire(now)
             self._sync_tracks(now)
-            self._save()
-            self._try_keepalived()
-            self._try_routing()
+            self._save(force=True)
             self._prepared = True
+        self._try_keepalived()
+        self._try_routing()
 
     def tick(self, now: float | None = None) -> bool:
         """Ein Wartungsdurchlauf: Rollen-Ereignisse, Ablauf, Konfig-Watch, Tracks."""
         now = self._now() if now is None else now
+        switched = False
         with self._lock:
             dirty = False
 
@@ -366,9 +412,9 @@ class Agent:
                 dirty = True
                 log.info("Manueller Wechsel abgelaufen; Betrieb wieder RUNNING.")
 
-            # Nur bei geänderten Dateien parsen (mtime_ns + Größe); unverändert
-            # heißt auch: ein früherer Fehler bleibt, bis die Dateien sich
-            # ändern. Der Tick läuft sonst 5×/s über beide JSONs.
+            # Nur bei geänderten Dateien parsen (mtime_ns + Größe + inode);
+            # unverändert heißt auch: ein früherer Fehler bleibt, bis die
+            # Dateien sich ändern. Der Tick läuft sonst 5×/s über beide JSONs.
             stat_now = _config_files_stat(self.paths.config_dir)
             if stat_now != self._config_stat:
                 self._config_stat = stat_now
@@ -383,6 +429,7 @@ class Agent:
                     if self.last_errors["config"] is not None:
                         self.last_errors["config"] = None
                     if node != self.node or cluster != self.cluster:
+                        switched = True
                         dirty = self._switch_config(node, cluster, now) or dirty
 
             retry_keepalived = (
@@ -396,21 +443,20 @@ class Agent:
 
         # Unterprozesse (systemctl, keepalived --config-test, ip) laufen
         # außerhalb des Locks, damit sie Probe-Thread und Kommando-API nicht
-        # blockieren. _try_* verändern nur Fehler-/Retry-Felder; Konfig und
-        # Zustand bleiben unberührt. (Beim seltenen Konfigurationswechsel
-        # laufen die Aufrufe weiterhin in _switch_config unter dem Lock.)
-        if retry_keepalived:
+        # blockieren; auch ein Konfigurationswechsel wendet jetzt außerhalb
+        # an (das Installer-Lock serialisiert gegen parallele apply-Aufrufe).
+        if switched or retry_keepalived:
             self._try_keepalived()
-        if retry_routing:
+        if switched or retry_routing:
             self._try_routing()
 
         with self._lock:
-            self._sync_state_safely(now, save=dirty)
+            self._sync_state_safely(now, save=dirty, force=dirty)
             return dirty
 
     def _switch_config(self, node: NodeConfig, cluster: ClusterConfig, now: float) -> bool:
         previous_offset = self.state.role_events_offset
-        new_state, _changed = _apply_identity(self.state, node, cluster)
+        new_state, _changed = _apply_identity(self.state, node, cluster, self.cluster)
         if new_state is not self.state:
             # Die Rollen-Ereignisdatei gilt weiter; nicht die Historie erneut einlesen.
             new_state.role_events_offset = previous_offset
@@ -419,9 +465,7 @@ class Agent:
         self.cluster = cluster
         self.last_errors["config"] = None
         log.info("HA-Konfiguration übernommen: Revision %s", cluster.revision)
-        self._sync_state_safely(now, save=True)
-        self._try_keepalived()
-        self._try_routing()
+        self._sync_state_safely(now, save=True, force=True)
         return True
 
     def record_probe_round(self, probe_round: ProbeRound) -> HealthState:
@@ -437,7 +481,9 @@ class Agent:
                 fall=self.cluster.probe_fall,
                 now=probe_round.finished_at,
             )
-            self._sync_state_safely(probe_round.finished_at, save=True)
+            # Zustandsdatei gedrosselt (nur Tracks jede Runde); die letzte
+            # Probe ist in state.json nicht versionsentscheidend.
+            self._sync_state_safely(probe_round.finished_at, save=True, force=False)
             if state is not previous:
                 log.info("Healthcheck-Zustand: %s -> %s", previous.value, state.value)
             return state
@@ -463,6 +509,7 @@ class Agent:
     def handle_command(
         self, command: str, args: dict[str, Any], *, now: float | None = None
     ) -> Any:
+        apply_needed = False
         with self._lock:
             now = self._now() if now is None else now
             if command == "status":
@@ -505,9 +552,7 @@ class Agent:
                     self._switch_config(node, cluster, now)
                 else:
                     self.last_errors["config"] = None
-                    self._try_keepalived()
-                    self._try_routing()
-                return self.status(now)
+                apply_needed = True
             elif command == "probe_now":
                 self._require_no_args(command, args)
                 self._probe_wake.set()
@@ -516,7 +561,13 @@ class Agent:
                 raise IpcError("unknown_command", f"Unbekannter Befehl: {command}")
 
             # Zustandsändernde Befehle: Tracks sofort nachziehen und sichern.
-            self._sync_state_safely(now, save=True)
+            self._sync_state_safely(now, save=True, force=True)
+        # Unterprozesse außerhalb des Locks (siehe tick); das Installer-Lock
+        # serialisiert sie gegen gleichzeitige Retry-/Wechsel-Anwendungen.
+        if apply_needed:
+            self._try_keepalived()
+            self._try_routing()
+        with self._lock:
             return self.status(now)
 
     # ------------------------------------------------------------------
@@ -631,7 +682,7 @@ class Agent:
                 )
                 # Fail-safe: Ohne Agent geht die Node in FAULT, bis er zurück ist.
                 self.tracks.write(TrackValues(health=values.health, hold=0, inhibit=1))
-                self._save()
+                self._save(force=True)
             except Exception:
                 log.exception("Zustand konnte beim Beenden nicht gesichert werden")
 

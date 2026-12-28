@@ -17,6 +17,7 @@ import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
 from .ipc import IpcClientError, call
@@ -28,6 +29,13 @@ def _fmt_number(value: Any, digits: int = 1) -> str:
     try:
         return f"{float(value):.{digits}f}"
     except (TypeError, ValueError):
+        return "?"
+
+
+def _fmt_time(value: Any) -> str:
+    try:
+        return datetime.fromtimestamp(float(value)).strftime("%d.%m.%Y %H:%M:%S")
+    except (TypeError, ValueError, OSError, OverflowError):
         return "?"
 
 
@@ -59,7 +67,7 @@ def format_status(status: Mapping[str, Any]) -> str:
         ok_count = sum(1 for check in checks if isinstance(check, Mapping) and check.get("ok"))
         lines.append(
             f"Letzte Probe: {'ok' if last_probe.get('ok') else 'fehlgeschlagen'} "
-            f"({ok_count}/{len(checks)} Ziele) um {_fmt_number(last_probe.get('finished_at'), 0)}"
+            f"({ok_count}/{len(checks)} Ziele) um {_fmt_time(last_probe.get('finished_at'))}"
         )
         for check in checks:
             if isinstance(check, Mapping) and not check.get("ok"):

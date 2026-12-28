@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -77,6 +78,7 @@ def make_host(
     probe_runner=None,
     clock: list[float] | None = None,
     now=None,
+    monotonic=None,
     write_configs: bool = True,
 ):
     paths = AgentPaths(
@@ -98,9 +100,9 @@ def make_host(
         runner = FakeRunner()
     if clock is None:
         clock = [0.0]
-
-    def monotonic() -> float:
-        return clock[0]
+    if monotonic is None:
+        def monotonic() -> float:
+            return clock[0]
 
     settings = AgentSettings(
         python="python3",
@@ -378,7 +380,7 @@ def test_config_change_is_picked_up_and_invalid_config_keeps_old(
     agent.record_probe_round(make_probe_round(True, at=1_002.0))
     assert agent.state.health.state is HealthState.HEALTHY
 
-    new_cluster = make_cluster(revision=4, advert_int=2.0)
+    new_cluster = make_cluster(revision=4, advert_int=2.0, probe_timeout=2.5)
     (host.paths.config_dir / "cluster.json").write_text(
         json.dumps(new_cluster.to_dict()), encoding="utf-8"
     )
@@ -386,6 +388,7 @@ def test_config_change_is_picked_up_and_invalid_config_keeps_old(
     assert agent.tick(now=1_003.0) is True
     assert agent.cluster.revision == 4
     assert agent.cluster.advert_int == 2.0
+    # Probe-relevante Änderung (probe_timeout) -> Health-Reset.
     assert agent.state.health.state is HealthState.UNKNOWN
     assert agent.state.last_probe is None
     text = host.paths.keepalived_config.read_text(encoding="utf-8")
@@ -409,6 +412,67 @@ def test_config_change_is_picked_up_and_invalid_config_keeps_old(
     agent.tick(now=1_005.0)
     assert agent.last_errors["config"] is None
     assert agent.tick(now=1_006.0) is False
+
+
+def test_devices_only_revision_keeps_health_and_last_probe(
+    tmp_path, make_node, make_cluster, make_probe_round
+):
+    # S5: Reine Geräteliste-/Revision-Änderungen dürfen einen gesunden Master
+    # nicht in UNKNOWN (Priorität -60) werfen – sonst gibt er die VIP ohne
+    # Ausfallgrund an die Gegen-Node ab.
+    node = make_node()
+    cluster = make_cluster()
+    host = make_host(tmp_path, node=node, cluster=cluster)
+    agent = host.agent
+    agent.prepare(now=1_000.0)
+    agent.handle_command("enable", {}, now=1_000.0)
+    agent.record_probe_round(make_probe_round(True, at=1_001.0))
+    agent.record_probe_round(make_probe_round(True, at=1_002.0))
+    assert agent.state.health.state is HealthState.HEALTHY
+
+    new_cluster = make_cluster(revision=4, devices=["192.168.10.50", "192.168.10.60"])
+    (host.paths.config_dir / "cluster.json").write_text(
+        json.dumps(new_cluster.to_dict()), encoding="utf-8"
+    )
+    assert agent.tick(now=1_003.0) is True
+    assert agent.cluster.revision == 4
+    assert agent.state.health.state is HealthState.HEALTHY
+    assert agent.state.last_probe is not None
+    assert (host.runtime / "health.track").read_text(encoding="ascii") == "0\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="st_ino-Wechsel ist auf Windows nicht zuverlässig")
+def test_replaced_config_file_with_same_mtime_and_size_is_detected(
+    tmp_path, make_node_obj, make_cluster_obj, monkeypatch
+):
+    # st_ino im Änderungs-Guard: eine per Backup-Restore ersetzte Datei mit
+    # identischer mtime+Größe muss trotzdem geparst werden.
+    host = make_host(tmp_path, node=make_node_obj, cluster=make_cluster_obj)
+    agent = host.agent
+    agent.prepare(now=1_000.0)
+    calls: list[int] = []
+    real = load_config_files
+
+    def counting(config_dir):
+        calls.append(1)
+        return real(config_dir)
+
+    monkeypatch.setattr("ha.agent.load_config_files", counting)
+    assert agent.tick(now=1_001.0) is False
+    assert len(calls) == 1
+
+    cluster_file = host.paths.config_dir / "cluster.json"
+    new_cluster = make_cluster_obj.with_devices(("192.168.10.50", "192.168.10.60"), 4)
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text(json.dumps(new_cluster.to_dict()), encoding="utf-8")
+    # mtime und Größe der alten Datei exakt wiederherstellen.
+    stat_before = cluster_file.stat()
+    os.replace(replacement, cluster_file)
+    os.utime(cluster_file, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+    assert cluster_file.stat().st_size == stat_before.st_size
+    assert agent.tick(now=1_002.0) is True
+    assert len(calls) == 2
+    assert agent.cluster.revision == 4
 
 
 def test_tick_skips_unchanged_config_files(tmp_path, make_node_obj, make_cluster_obj, monkeypatch):
@@ -495,7 +559,7 @@ def test_tick_survives_state_save_failure(tmp_path, make_node_obj, make_cluster_
     agent = host.agent
     agent.prepare(now=1_000.0)
 
-    def boom():
+    def boom(force: bool = False):
         raise OSError("Datenträger voll")
 
     monkeypatch.setattr(agent, "_save", boom)
@@ -503,6 +567,24 @@ def test_tick_survives_state_save_failure(tmp_path, make_node_obj, make_cluster_
     append_role_event(host.runtime, RoleEvent(at=1_001.0, role=VrrpRole.MASTER))
     assert agent.tick(now=1_001.0) is True  # Ereignis übernommen, kein Absturz
     assert agent.state.observed_role is VrrpRole.MASTER
+
+
+def test_state_write_throttle_limits_probe_round_persistence(
+    tmp_path, make_node_obj, make_cluster_obj, make_probe_round, monkeypatch
+):
+    host = make_host(tmp_path, node=make_node_obj, cluster=make_cluster_obj)
+    agent = host.agent
+    agent.prepare(now=1_000.0)
+    saved: list[int] = []
+    monkeypatch.setattr(host.store, "save", lambda state: saved.append(1))
+    # Probe-Runden innerhalb des Fensters (monotonic bleibt 0.0) schreiben
+    # state.json nicht neu – nur die Track-Dateien werden jede Runde gepflegt.
+    agent.record_probe_round(make_probe_round(True, at=1_001.0))
+    agent.record_probe_round(make_probe_round(True, at=1_002.0))
+    assert saved == []
+    # Admin-/Rollenänderungen umgehen die Drossel und persistieren sofort.
+    agent.handle_command("enable", {}, now=1_003.0)
+    assert len(saved) == 1
 
 
 def test_serve_exits_when_ipc_server_dies(tmp_path, make_node_obj, make_cluster_obj, monkeypatch):
@@ -645,7 +727,7 @@ def test_probe_loop_records_results_and_stops(tmp_path, make_node_obj, make_clus
     cluster = make_cluster_obj
     host = make_host(
         tmp_path, node=make_node_obj, cluster=cluster, probe_runner=probe_runner,
-        now=time.time,
+        now=time.time, monotonic=time.monotonic,
     )
     agent = host.agent
     agent.prepare(now=time.time())
@@ -662,6 +744,14 @@ def test_probe_loop_records_results_and_stops(tmp_path, make_node_obj, make_clus
                 break
             time.sleep(0.02)
         assert healthy
+        # Persistenz ist auf höchstens einen Schreib je STATE_WRITE_INTERVAL
+        # gedrosselt: solange der Loop läuft, landet der gesunde Zustand
+        # spätestens nach dem Fenster auf der Platte.
+        persist_deadline = time.monotonic() + 10.0
+        while host.store.load().health.state is not HealthState.HEALTHY:
+            assert time.monotonic() < persist_deadline, \
+                "Health wurde nicht innerhalb des Throttle-Fensters persistiert"
+            time.sleep(0.05)
     finally:
         agent.request_stop()
         thread.join(timeout=5.0)
@@ -674,7 +764,6 @@ def test_probe_loop_records_results_and_stops(tmp_path, make_node_obj, make_clus
         cluster.probe_timeout,
     )
     assert (host.runtime / "health.track").read_text(encoding="ascii") == "0\n"
-    assert host.store.load().health.state is HealthState.HEALTHY
 
 
 def test_status_model_is_json_serialisable(tmp_path, make_node_obj, make_cluster_obj):

@@ -60,9 +60,11 @@ def _parse_int(token: str) -> int | None:
 
 
 def line_matches_route(line: str, route: ProbeRoute) -> bool:
-    """Prüft eine Zeile aus ``ip -4 rule show`` gegen ``fwmark`` und Tabelle."""
-    _prefix, separator, rest = line.partition(":")
+    """Prüft eine Zeile aus ``ip -4 rule show`` gegen Priorität, fwmark und Tabelle."""
+    priority_text, separator, rest = line.partition(":")
     if not separator:
+        return False
+    if _parse_int(priority_text.strip()) != route.priority:
         return False
     tokens = rest.split()
     fwmark_value: int | None = None

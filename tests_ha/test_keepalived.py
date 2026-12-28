@@ -371,6 +371,16 @@ def test_notify_helper_parses_keepalived_arguments(tmp_path):
     assert notify.main(["--runtime-dir", runtime, "--role", "MASTER", "--priority", "999"]) == 2
 
 
+def test_notify_helper_rejects_invalid_instance(tmp_path):
+    runtime = str(tmp_path)
+    assert notify.main([
+        "--runtime-dir", runtime, "--instance", "bad name",
+        "INSTANCE", "bad name", "MASTER", "150",
+    ]) == 2
+    events, _ = read_role_events(tmp_path, 0)
+    assert events == []
+
+
 def test_installer_applies_tests_and_reloads_once(tmp_path):
     config_path = tmp_path / "etc" / "keepalived.conf"
     applied_path = tmp_path / "run" / "keepalived.applied"

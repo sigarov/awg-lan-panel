@@ -38,6 +38,9 @@ def test_line_matching_handles_iproute2_formats():
     assert line_matches_route("110:\tfrom all fwmark 0x4841 table 100", ROUTE) is True
     assert line_matches_route("110:\tfrom all fwmark 0x4841 lookup 101", ROUTE) is False
     assert line_matches_route("110:\tfrom all fwmark 0x1 lookup 100", ROUTE) is False
+    # Falsche Priorität gilt nicht als erfüllt – die garantierte Priorität
+    # muss tatsächlich gesetzt sein.
+    assert line_matches_route("999:\tfrom all fwmark 0x4841 lookup 100", ROUTE) is False
     assert line_matches_route("from all fwmark 0x4841 lookup 100", ROUTE) is False
     assert line_matches_route("110:\tfrom all lookup 100", ROUTE) is False
     assert line_matches_route("", ROUTE) is False
@@ -108,9 +111,12 @@ def test_ensure_surfaces_add_failure():
     assert len(calls) == 2
 
 
-def test_matching_rule_with_mask_and_other_priority_is_accepted():
+def test_matching_rule_with_mask_and_other_priority_is_repaired():
+    # Gleicher fwmark/Table, aber falsche Priorität: gilt als fehlend, die
+    # Regel wird mit der garantierten Priorität ergänzt.
     rules = ["999:\tfrom all fwmark 0x4841/0xffffffff lookup 100"]
     calls: list[list[str]] = []
     setup = RoutingSetup(ROUTE, runner=_route_runner(rules, calls))
-    assert setup.ensure() is False
-    assert len(calls) == 1
+    assert setup.ensure() is True
+    assert len(calls) == 2
+    assert rules[-1] == "110:\tfrom all fwmark 0x4841 lookup 100"
