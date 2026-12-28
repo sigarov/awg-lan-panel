@@ -2,6 +2,9 @@
 
 ## 2.2.3 – Sync-Härtung, Tunnel-Überwachung, Agent-Verfeinerung
 
+Docker-Image: `sigarov/awg-lan-panel:2.2.3` und `latest` (amd64/arm64),
+Digest `sha256:c5669919b9b5bdceb95a6af2497edc495b9f7451b919328f4cc6eba22b5f640a`.
+
 - **`/ha/sync` integritätsgeschützt:** Der Payload trägt die volle
   Cluster-Konfiguration und ist mit einem HMAC über `PANEL_SYNC_SECRET`
   (Fallback `PANEL_SECRET`) signiert; Zeitstempelfenster (60 s) und
