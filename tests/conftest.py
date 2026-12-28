@@ -78,6 +78,7 @@ def panel(tmp_path, monkeypatch):
     module._last_counts.clear()
     module._speed_prev.clear()
     module._speed_state.clear()
+    monkeypatch.setattr(module, "_speed_last_poll", 0.0)
     module.app.config.update(TESTING=True)
     module.init_db()
     return module

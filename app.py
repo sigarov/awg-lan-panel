@@ -74,6 +74,7 @@ _last_counts: dict[str, tuple[int, int]] = {}
 SPEED_LOCK = threading.Lock()
 _speed_prev: dict[str, tuple[int, int, float]] = {}
 _speed_state: dict[str, dict[str, float | None]] = {}
+_speed_last_poll = 0.0
 
 
 class PanelError(RuntimeError):
@@ -386,6 +387,7 @@ def ensure_nat() -> None:
 
 def _ensure_accounting(ips: list[str]) -> None:
     """Create our own accounting chain and jump before all ACCEPT rules."""
+    global _speed_last_poll
     if sh("iptables", "-w", "5", "-L", ACCT_CHAIN).returncode != 0:
         _iptables("-N", ACCT_CHAIN)
     _iptables("-F", ACCT_CHAIN)
@@ -400,6 +402,7 @@ def _ensure_accounting(ips: list[str]) -> None:
     with SPEED_LOCK:
         _speed_prev.clear()
         _speed_state.clear()
+        _speed_last_poll = 0.0
     # Die Kette wurde geleert: gespeicherte Rohzähler-Baseline gilt nicht mehr.
     with db() as conn:
         conn.execute("DELETE FROM counter_state")
@@ -460,12 +463,27 @@ def sample_counters() -> None:
 
 
 def poll_speed() -> None:
-    """Lese die Kernelzähler häufiger und berechne Mbit/s je Gerät."""
+    """Lese die Kernelzähler auf Abruf und berechne Mbit/s je Gerät.
+
+    Der Poll läuft nur, wenn ``/api/speed`` von einer geöffneten Geräteseite
+    abgefragt wird, und höchstens einmal pro ``SPEED_INTERVAL``. Ohne offene
+    Seite wird kein ``iptables-save`` ausgeführt.
+    """
+    global _speed_last_poll
     if shutil.which("iptables-save") is None:
         return
-    now = time.monotonic()
-    current = read_accounting()
     with SPEED_LOCK:
+        now = time.monotonic()
+        if (_speed_last_poll and
+                now - _speed_last_poll < max(0.5, SPEED_INTERVAL - 0.25)):
+            return
+        if _speed_last_poll and now - _speed_last_poll > max(10.0, 5.0 * SPEED_INTERVAL):
+            # Nach längerer Pause keine Durchschnittsrate über die Pausendauer
+            # anzeigen; der nächste Poll kurz danach liefert die Live-Rate.
+            _speed_prev.clear()
+            _speed_state.clear()
+        current = read_accounting()
+        _speed_last_poll = now
         current_ips = set(current)
         for ip in list(_speed_state):
             if ip not in current_ips:
@@ -1030,7 +1048,7 @@ def index():
 <label for=period class=period-label>Zeitraum</label>
 </form></th><th style='text-align:right'>Aktuell</th></tr></thead>
 <tbody>{rows}</tbody></table></div>
-<p class=small>↓ Download (aus dem Tunnel zum Gerät) · ↑ Upload (vom Gerät in den Tunnel). Datenmengen werden etwa minütlich aktualisiert, die Geschwindigkeit alle {SPEED_INTERVAL} Sekunden.</p></div>
+<p class=small>↓ Download (aus dem Tunnel zum Gerät) · ↑ Upload (vom Gerät in den Tunnel). Datenmengen werden etwa minütlich aktualisiert, die Geschwindigkeit alle {SPEED_INTERVAL} Sekunden, solange diese Seite geöffnet ist.</p></div>
 <div class=card><h3>Gerät hinzufügen</h3>
 <form method=post action='{url_for('add')}'>
 <input type=hidden name=csrf_token value='{_esc(token)}'>
@@ -1079,18 +1097,20 @@ SPEED_JS = r"""
       .catch(function () { /* Server kurz nicht erreichbar: letzte Werte stehen lassen */ });
   }
   update();
-  setInterval(update, 1500);
+  setInterval(update, __SPEED_INTERVAL_MS__);
 })();
 """
 
 
 @app.get("/speed.js")
 def speed_js() -> Response:
-    return Response(SPEED_JS, mimetype="application/javascript")
+    script = SPEED_JS.replace("__SPEED_INTERVAL_MS__", str(SPEED_INTERVAL * 1000))
+    return Response(script, mimetype="application/javascript")
 
 
 @app.get("/api/speed")
 def api_speed() -> Response:
+    poll_speed()
     return Response(json.dumps({"clients": speed_snapshot()}), mimetype="application/json")
 
 
@@ -2099,14 +2119,6 @@ def sampler_loop() -> None:
             log.exception("Hintergrundprüfung (Zähler/Regeln) fehlgeschlagen")
 
 
-def speed_loop() -> None:
-    while not STOP_EVENT.wait(SPEED_INTERVAL):
-        try:
-            poll_speed()
-        except Exception:
-            log.exception("Geschwindigkeitsmessung fehlgeschlagen")
-
-
 def main() -> int:
     logging.basicConfig(level=getattr(logging, os.environ.get("LOG_LEVEL", "INFO").upper(), logging.INFO),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -2120,7 +2132,6 @@ def main() -> int:
         log.error("Start abgebrochen: %s", exc)
         return 1
     threading.Thread(target=sampler_loop, daemon=True, name="traffic-sampler").start()
-    threading.Thread(target=speed_loop, daemon=True, name="speed-sampler").start()
     log.info("AWG LAN Panel hört auf http://0.0.0.0:%d (Tunnel %s, LAN %s)", PORT, DEV, LAN_DEV)
     serve(app, host="0.0.0.0", port=PORT, threads=4, ident="awg-lan-panel")
     return 0

@@ -376,11 +376,17 @@ def test_delete_requires_second_confirmation(admin_client, panel, monkeypatch):
 
 
 def test_speed_api_requires_login_and_returns_snapshot(admin_client, panel, client, monkeypatch):
+    polled = []
+    monkeypatch.setattr(panel, "poll_speed", lambda: polled.append(1))
     panel._speed_state["192.168.10.92"] = {"down": 12.5, "up": 1.25}
     body = admin_client.get("/api/speed").get_json()
     assert body["clients"]["192.168.10.92"] == {"down": 12.5, "up": 1.25}
+    assert polled == [1]
     assert admin_client.get("/speed.js").status_code == 200
-    assert "/api/speed" in admin_client.get("/speed.js").get_data(as_text=True)
+    script = admin_client.get("/speed.js").get_data(as_text=True)
+    assert "/api/speed" in script
+    assert f"setInterval(update, {panel.SPEED_INTERVAL * 1000})" in script
+    assert "__SPEED_INTERVAL_MS__" not in script
     # Ohne Anmeldung wird weder die API noch das Skript ausgeliefert.
     anon = panel.app.test_client()
     assert anon.get("/api/speed").status_code == 302
@@ -407,6 +413,22 @@ def test_poll_speed_computes_megabits_per_second(panel, monkeypatch):
     snap = panel.speed_snapshot()["192.168.10.92"]
     assert snap["up"] == pytest.approx(100 * 8 / 2 / 1_000_000)
     assert snap["down"] == pytest.approx(200 * 8 / 2 / 1_000_000)
+
+
+def test_poll_speed_is_throttled_to_interval(panel, monkeypatch):
+    calls = []
+    monkeypatch.setattr(panel, "read_accounting", lambda: calls.append(1) or {})
+    monkeypatch.setattr(panel.shutil, "which", lambda n: "/usr/sbin/iptables-save")
+    times = iter([100.0, 100.5, 102.0])
+    monkeypatch.setattr(panel.time, "monotonic", lambda: next(times))
+    panel.poll_speed()
+    panel.poll_speed()
+    panel.poll_speed()
+    assert len(calls) == 2
+
+
+def test_no_idle_speed_thread(panel):
+    assert not hasattr(panel, "speed_loop")
 
 
 def test_index_contains_script_and_csp_allows_it(admin_client, panel, monkeypatch):
