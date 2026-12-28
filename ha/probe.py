@@ -37,6 +37,22 @@ _SO_MARK = getattr(socket, "SO_MARK", 36)
 Resolver = Callable[[str, int, int, int], list[tuple[Any, ...]]]
 Exchange = Callable[[ProbeTarget, str, str | None, int | None, float], tuple[int, bytes]]
 
+_DEFAULT_TLS_CONTEXT: ssl.SSLContext | None = None
+_DEFAULT_TLS_CONTEXT_LOCK = threading.Lock()
+
+
+def _default_tls_context() -> ssl.SSLContext:
+    """System-SSL-Kontext einmal je Prozess laden (CA-Store ist teuer)."""
+    global _DEFAULT_TLS_CONTEXT
+    context = _DEFAULT_TLS_CONTEXT
+    if context is None:
+        with _DEFAULT_TLS_CONTEXT_LOCK:
+            context = _DEFAULT_TLS_CONTEXT
+            if context is None:
+                context = ssl.create_default_context()
+                _DEFAULT_TLS_CONTEXT = context
+    return context
+
 
 class ProbeFailure(RuntimeError):
     """Ein Netzwerk- oder Antwortfehler, der als krank gewertet wird."""
@@ -268,7 +284,7 @@ def _exchange(
         if parts.scheme == "https":
             # Der Produktionspfad verwendet immer den sicheren Systemkontext;
             # ein eigener Kontext ist nur für den lokalen TLS-Test vorgesehen.
-            context = tls_context or ssl.create_default_context()
+            context = tls_context if tls_context is not None else _default_tls_context()
             raw.settimeout(remaining())
             # Erst ohne Handshake wrappen: wrap_socket trennt das rohe Socket
             # bereits ab. Würde es direkt handshaken, könnte der Timer das

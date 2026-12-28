@@ -563,6 +563,12 @@ class Agent:
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
         self._probe_thread = None
+        closer = getattr(self.probe_runner, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                log.exception("Probe-Unterprozess konnte beim Beenden nicht gestoppt werden")
         with self._lock:
             try:
                 now = self._now()

@@ -23,7 +23,7 @@ PAYLOAD = {
 }
 
 STUB_OK = (
-    "import sys, json; sys.stdin.buffer.read(); "
+    "import sys, json; sys.stdin.buffer.readline(); "
     "print(json.dumps({'ok': True, 'checked_at': 42.0, 'latency_ms': 3.5, "
     "'http_status': 200, 'resolved_ip': '8.8.8.8', 'bytes_read': 2, 'error': None}))"
 )
@@ -149,7 +149,7 @@ def test_subprocess_runner_handles_nonzero_exit_and_invalid_output():
 
 def test_subprocess_runner_passes_through_child_failure_result():
     child = (
-        "import sys, json; sys.stdin.buffer.read(); "
+        "import sys, json; sys.stdin.buffer.readline(); "
         "print(json.dumps({'ok': False, 'checked_at': 1.0, 'latency_ms': 2.0, "
         "'http_status': None, 'resolved_ip': None, 'bytes_read': 0, 'error': 'HTTP-Status 503'}))"
     )
@@ -166,7 +166,7 @@ def test_subprocess_runner_passes_through_child_failure_result():
 
 def test_default_runner_uses_module_and_sets_package_path():
     runner = SubprocessProbeRunner(python=sys.executable)
-    assert runner.command == (sys.executable, "-m", "ha.probe_exec")
+    assert runner.command == (sys.executable, "-m", "ha.probe_exec", "--loop")
     package_root = str(Path(probe_exec.__file__).resolve().parent.parent)
     assert package_root in runner.env["PYTHONPATH"].split(os.pathsep)
     assert runner.grace == 2.0
@@ -179,6 +179,100 @@ def test_default_runner_uses_module_and_sets_package_path():
 def test_default_runner_really_executes_probe_exec_module():
     runner = SubprocessProbeRunner(python=sys.executable, grace=3.0)
     target = ProbeTarget(url=PAYLOAD["url"])
-    result = runner(target, interface="", mark=None, timeout=0.3)
-    assert result.ok is False
-    assert "Tunnel-Interface" in result.error
+    try:
+        result = runner(target, interface="", mark=None, timeout=0.3)
+        assert result.ok is False
+        assert "Tunnel-Interface" in result.error
+    finally:
+        runner.close()
+
+
+def test_persistent_runner_reuses_worker_process():
+    loop_stub = (
+        "import sys, json, os\n"
+        "for line in sys.stdin.buffer:\n"
+        "    print(json.dumps({'ok': True, 'checked_at': 42.0, 'latency_ms': 3.5, "
+        "'http_status': 200, 'resolved_ip': '8.8.8.8', 'bytes_read': os.getpid(), "
+        "'error': None}), flush=True)\n"
+    )
+    runner = SubprocessProbeRunner(
+        command=[sys.executable, "-c", loop_stub], grace=2.0, env=dict(os.environ)
+    )
+    target = ProbeTarget(url=PAYLOAD["url"], expect_contains="ok")
+    try:
+        first = runner(target, interface="awglan", mark=0x4841, timeout=1.0)
+        second = runner(target, interface="awglan", mark=0x4841, timeout=1.0)
+        assert first.ok is True and second.ok is True
+        assert first.bytes_read == second.bytes_read > 0
+    finally:
+        runner.close()
+
+
+def test_persistent_runner_reuses_worker_after_failed_result():
+    loop_stub = (
+        "import sys, json, os\n"
+        "for line in sys.stdin.buffer:\n"
+        "    print(json.dumps({'ok': False, 'checked_at': 1.0, 'latency_ms': 2.0, "
+        "'http_status': None, 'resolved_ip': None, 'bytes_read': os.getpid(), "
+        "'error': 'HTTP-Status 503'}), flush=True)\n"
+    )
+    runner = SubprocessProbeRunner(
+        command=[sys.executable, "-c", loop_stub], grace=2.0, env=dict(os.environ)
+    )
+    target = ProbeTarget(url=PAYLOAD["url"])
+    try:
+        first = runner(target, interface="awglan", mark=None, timeout=1.0)
+        second = runner(target, interface="awglan", mark=None, timeout=1.0)
+        assert first.ok is False and second.ok is False
+        assert first.error == "HTTP-Status 503" and second.error == "HTTP-Status 503"
+        assert first.bytes_read == second.bytes_read > 0
+    finally:
+        runner.close()
+
+
+def test_persistent_runner_restarts_worker_after_timeout(tmp_path):
+    marker = tmp_path / "worker-started"
+    loop_stub = (
+        "import sys, json, os, time\n"
+        "marker = sys.argv[1]\n"
+        "for line in sys.stdin.buffer:\n"
+        "    if not os.path.exists(marker):\n"
+        "        open(marker, 'w').write('1')\n"
+        "        time.sleep(30)\n"
+        "    print(json.dumps({'ok': True, 'checked_at': 42.0, 'latency_ms': 3.5, "
+        "'http_status': 200, 'resolved_ip': '8.8.8.8', 'bytes_read': 2, "
+        "'error': None}), flush=True)\n"
+    )
+    runner = SubprocessProbeRunner(
+        command=[sys.executable, "-c", loop_stub, str(marker)],
+        grace=0.3,
+        env=dict(os.environ),
+    )
+    target = ProbeTarget(url=PAYLOAD["url"])
+    try:
+        first = runner(target, interface="awglan", mark=None, timeout=0.05)
+        assert first.ok is False
+        assert "Zeitbudget" in first.error
+        second = runner(target, interface="awglan", mark=None, timeout=1.0)
+        assert second.ok is True
+    finally:
+        runner.close()
+
+
+def test_probe_exec_loop_answers_every_request(monkeypatch, capsys):
+    def fake_run_probe(target, *, interface, mark, timeout):
+        return ProbeResult(
+            ok=True, checked_at=1.0, latency_ms=0.5, http_status=204, bytes_read=mark or 0
+        )
+
+    monkeypatch.setattr(probe_exec, "run_probe", fake_run_probe)
+    first = json.dumps(PAYLOAD)
+    second = json.dumps({**PAYLOAD, "timeout": 1.0})
+    monkeypatch.setattr(
+        sys, "stdin", io.TextIOWrapper(io.BytesIO((first + "\n" + second + "\n").encode("utf-8")))
+    )
+    assert probe_exec.main(["--loop"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2
+    parsed = [json.loads(line) for line in lines]
+    assert all(item["ok"] is True and item["http_status"] == 204 for item in parsed)

@@ -2,12 +2,15 @@
 
 ``run_probe`` begrenzt DNS und HTTP bereits mit einem gemeinsamen Zeitbudget.
 Ein hängender ``getaddrinfo``-Thread lässt sich aber nicht abbrechen und würde
-im Agentenprozess fortleben. Deshalb startet der Agent jede Einzelprobe als
-eigenen Python-Unterprozess; überschreitet er sein Budget (plus Gnadenfrist),
-wird er hart beendet und als Fehlschlag gewertet.
+im Agentenprozess fortleben. Deshalb läuft die Probe in einem eigenen
+Python-Unterprozess; überschreitet er sein Budget (plus Gnadenfrist), wird er
+hart beendet und als Fehlschlag gewertet.
 
-Der Unterprozess liest genau ein JSON-Objekt von stdin und schreibt genau ein
-:class:`ha.probe.ProbeResult`-JSON-Objekt nach stdout::
+Der Unterprozess liest im Einmalmodus genau ein JSON-Objekt von stdin und
+schreibt genau ein :class:`ha.probe.ProbeResult`-JSON-Objekt nach stdout.
+Mit ``--loop`` bleibt er als Worker am Leben und verarbeitet eine JSON-Anfrage
+pro Zeile, damit Python-Start, Importe und der SSL-Kontext nicht bei jeder
+Probe erneut anfallen. Der Runner startet ihn nach Timeout oder Absturz neu::
 
     {"url": "...", "expect_contains": null, "interface": "awglan",
      "mark": 18513, "timeout": 1.5}
@@ -17,12 +20,14 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from .model import ProbeTarget
 from .probe import ProbeResult, run_probe
@@ -30,6 +35,7 @@ from .probe import ProbeResult, run_probe
 REQUEST_KEYS = {"url", "expect_contains", "interface", "mark", "timeout"}
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_OUTPUT_BYTES = 64 * 1024
+_EOF = object()
 
 
 def failure_result(message: str, *, checked_at: float | None = None) -> ProbeResult:
@@ -65,26 +71,75 @@ def execute_probe_request(payload: Any) -> dict[str, Any]:
         return failure_result(f"Ungültige Probe-Anfrage: {type(exc).__name__}: {exc}").to_dict()
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    del argv
-    raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+def _handle_request(raw: bytes) -> ProbeResult:
+    """Eine gelesene Anfrage (ohne Zeilenende) in ein Ergebnis übersetzen."""
     try:
         if len(raw) > MAX_REQUEST_BYTES:
             raise ValueError("Anfrage ist zu groß.")
         payload = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError) as exc:
-        result = failure_result(f"Probe-Anfrage nicht lesbar: {exc}")
-    else:
-        result = ProbeResult.from_dict(execute_probe_request(payload))
+        return failure_result(f"Probe-Anfrage nicht lesbar: {exc}")
+    return ProbeResult.from_dict(execute_probe_request(payload))
+
+
+def _json_line(payload: Mapping[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+
+
+def _loop() -> int:
+    """Worker-Schleife: eine Anfrage pro Zeile, eine Antwortzeile pro Anfrage."""
+    stdin = sys.stdin.buffer
+    while True:
+        raw = stdin.readline(MAX_REQUEST_BYTES + 2)
+        if not raw:
+            return 0
+        if len(raw) > MAX_REQUEST_BYTES + 1:
+            # Rest der zu langen Zeile verwerfen, damit die nächste Anfrage synchron bleibt.
+            while raw and not raw.endswith(b"\n"):
+                raw = stdin.readline(MAX_REQUEST_BYTES + 2)
+            result = failure_result("Probe-Anfrage ist zu groß.")
+        else:
+            result = _handle_request(raw)
+        sys.stdout.write(_json_line(result.to_dict()) + "\n")
+        sys.stdout.flush()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["--loop"]:
+        return _loop()
+    raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+    result = _handle_request(raw)
     # Reines ASCII: die Ausgabe bleibt unabhängig von der Locale-Kodierung des
     # Kindprozesses (relevant für Windows-Tests und LC_ALL=C).
-    sys.stdout.write(json.dumps(result.to_dict(), ensure_ascii=True, separators=(",", ":")))
+    sys.stdout.write(_json_line(result.to_dict()))
     sys.stdout.flush()
     return 0
 
 
+class _LineReader(threading.Thread):
+    """Liest Antwortzeilen des Workers, damit der Aufrufer ein Zeitlimit setzen kann."""
+
+    def __init__(self, stream: BinaryIO, output: queue.Queue[Any]) -> None:
+        super().__init__(daemon=True, name="awg-ha-probe-worker")
+        self._stream = stream
+        self._output = output
+
+    def run(self) -> None:
+        try:
+            while True:
+                line = self._stream.readline(MAX_OUTPUT_BYTES + 2)
+                if not line:
+                    break
+                self._output.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._output.put(_EOF)
+
+
 class SubprocessProbeRunner:
-    """Führt ``execute_probe_request`` als eigenen, killbaren Prozess aus."""
+    """Führt ``execute_probe_request`` in einem dauerhaften, killbaren Worker aus."""
 
     def __init__(
         self,
@@ -101,7 +156,7 @@ class SubprocessProbeRunner:
             interpreter = python or sys.executable
             if not interpreter:
                 raise ValueError("Kein Python-Interpreter für den Probe-Unterprozess bekannt.")
-            command = (interpreter, "-m", "ha.probe_exec")
+            command = (interpreter, "-m", "ha.probe_exec", "--loop")
         self.command = tuple(str(part) for part in command)
         if not self.command:
             raise ValueError("command darf nicht leer sein.")
@@ -115,6 +170,84 @@ class SubprocessProbeRunner:
             self.env: dict[str, str] = environment
         else:
             self.env = dict(env)
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen[bytes] | None = None
+        self._lines: queue.Queue[Any] | None = None
+        self._reader: _LineReader | None = None
+
+    def _start_locked(self) -> subprocess.Popen[bytes]:
+        process = subprocess.Popen(
+            list(self.command),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=self.env,
+        )
+        if process.stdin is None or process.stdout is None:
+            process.kill()
+            process.wait()
+            raise OSError("Probe-Unterprozess hat keine Pipes.")
+        lines: queue.Queue[Any] = queue.Queue()
+        reader = _LineReader(process.stdout, lines)
+        self._process = process
+        self._lines = lines
+        self._reader = reader
+        reader.start()
+        return process
+
+    def _discard_locked(self, *, kill: bool = False) -> int | None:
+        process = self._process
+        reader = self._reader
+        self._process = None
+        self._lines = None
+        self._reader = None
+        if process is None:
+            return None
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except (OSError, ValueError):
+            pass
+        if kill and process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=1.0)
+        try:
+            if process.stdout is not None:
+                process.stdout.close()
+        except (OSError, ValueError):
+            pass
+        return process.returncode
+
+    def close(self) -> None:
+        """Worker beenden; der nächste Aufruf startet bei Bedarf einen neuen."""
+        with self._lock:
+            self._discard_locked()
+
+    @staticmethod
+    def _send_locked(process: subprocess.Popen[bytes], payload: bytes) -> bool:
+        try:
+            if process.stdin is None:
+                return False
+            process.stdin.write(payload)
+            process.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
 
     def __call__(
         self, target: ProbeTarget, *, interface: str, mark: int | None, timeout: float
@@ -128,36 +261,55 @@ class SubprocessProbeRunner:
             "mark": mark,
             "timeout": float(timeout),
         }
-        payload = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        payload = (
+            json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        )
         started = time.monotonic()
-        try:
-            completed = subprocess.run(
-                list(self.command),
-                input=payload,
-                capture_output=True,
-                timeout=float(timeout) + self.grace,
-                env=self.env,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return failure_result(
-                "Probe-Unterprozess hat das Zeitbudget überschritten und wurde beendet."
-            )
-        except OSError as exc:
-            return failure_result(f"Probe-Unterprozess konnte nicht gestartet werden: {type(exc).__name__}")
+        with self._lock:
+            process = self._process
+            if process is None or process.poll() is not None or self._lines is None:
+                self._discard_locked()
+                try:
+                    process = self._start_locked()
+                except OSError as exc:
+                    return failure_result(
+                        f"Probe-Unterprozess konnte nicht gestartet werden: {type(exc).__name__}"
+                    )
+            if not self._send_locked(process, payload):
+                # Der Worker kann zwischen zwei Proben gestorben sein: einmal neu starten.
+                self._discard_locked()
+                try:
+                    process = self._start_locked()
+                except OSError as exc:
+                    return failure_result(
+                        f"Probe-Unterprozess konnte nicht gestartet werden: {type(exc).__name__}"
+                    )
+                if not self._send_locked(process, payload):
+                    self._discard_locked(kill=True)
+                    return failure_result("Probe-Unterprozess konnte die Anfrage nicht annehmen.")
+            lines = self._lines
+            assert lines is not None
+            try:
+                item = lines.get(timeout=float(timeout) + self.grace)
+            except queue.Empty:
+                self._discard_locked(kill=True)
+                return failure_result(
+                    "Probe-Unterprozess hat das Zeitbudget überschritten und wurde beendet."
+                )
+            if item is _EOF:
+                code = self._discard_locked()
+                return failure_result(f"Probe-Unterprozess endete mit Code {code}.")
+            line = item
+            if len(line) > MAX_OUTPUT_BYTES + 1:
+                self._discard_locked(kill=True)
+                return failure_result("Probe-Unterprozess lieferte zu viel Ausgabe.")
+            try:
+                raw = json.loads(line.decode("utf-8"))
+                result = ProbeResult.from_dict(raw)
+            except (ValueError, UnicodeError, TypeError):
+                self._discard_locked(kill=True)
+                return failure_result("Probe-Unterprozess lieferte kein gültiges Ergebnis.")
         elapsed_ms = max(0.0, (time.monotonic() - started) * 1000.0)
-        if completed.returncode != 0:
-            return failure_result(
-                f"Probe-Unterprozess endete mit Code {completed.returncode}."
-            )
-        stdout = completed.stdout or b""
-        if len(stdout) > MAX_OUTPUT_BYTES:
-            return failure_result("Probe-Unterprozess lieferte zu viel Ausgabe.")
-        try:
-            raw = json.loads(stdout.decode("utf-8"))
-            result = ProbeResult.from_dict(raw)
-        except (ValueError, UnicodeError, TypeError):
-            return failure_result("Probe-Unterprozess lieferte kein gültiges Ergebnis.")
         if result.ok:
             return result
         return ProbeResult(

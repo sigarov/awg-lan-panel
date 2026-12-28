@@ -616,3 +616,17 @@ def test_status_model_is_json_serialisable(tmp_path, make_node_obj, make_cluster
     }
     assert status["cluster"]["vip"] == make_cluster_obj.vip
     assert status["config_hash"] == make_cluster_obj.config_hash()
+
+
+def test_shutdown_closes_probe_runner(tmp_path, make_node_obj, make_cluster_obj):
+    closed = []
+
+    def probe_runner(target, *, interface, mark, timeout):
+        raise AssertionError("darf beim Shutdown nicht aufgerufen werden")
+
+    probe_runner.close = lambda: closed.append(True)
+    host = make_host(
+        tmp_path, node=make_node_obj, cluster=make_cluster_obj, probe_runner=probe_runner
+    )
+    host.agent._shutdown()
+    assert closed == [True]

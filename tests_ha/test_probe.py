@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import ha.probe as probe_module
 from ha.model import ProbeTarget
 from ha.probe import (
     MAX_RESPONSE_BYTES,
@@ -29,6 +30,21 @@ PUBLIC_IP_2 = "1.1.1.1"
 def public_resolver(host, port, family, kind):
     assert host == "probe.example.test"
     return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (PUBLIC_IP, 0))]
+
+
+def test_default_tls_context_is_created_once(monkeypatch):
+    created = []
+    sentinel = object()
+
+    def fake_context():
+        created.append(1)
+        return sentinel
+
+    monkeypatch.setattr(probe_module, "_DEFAULT_TLS_CONTEXT", None)
+    monkeypatch.setattr(probe_module.ssl, "create_default_context", fake_context)
+    assert probe_module._default_tls_context() is sentinel
+    assert probe_module._default_tls_context() is sentinel
+    assert len(created) == 1
 
 
 def target(marker="awg-probe-ok"):
