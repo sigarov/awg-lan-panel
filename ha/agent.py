@@ -61,6 +61,7 @@ log = logging.getLogger("ha.agent")
 DEFAULT_CONFIG_DIR = "/etc/awg-lan-panel-ha"
 DEFAULT_STATE_DIR = "/var/lib/awg-lan-panel-ha"
 DEFAULT_RUNTIME_DIR = "/run/awg-lan-panel-ha"
+DEFAULT_SOCKET = "/run/awg-ha-panel/agent.sock"
 DEFAULT_KEEPALIVED_CONFIG = "/etc/keepalived/keepalived.conf"
 DEFAULT_PROBE_MARK = 0x4841
 DEFAULT_ROUTING_TABLE = 100
@@ -657,7 +658,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config-dir", default=DEFAULT_CONFIG_DIR)
     parser.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
     parser.add_argument("--runtime-dir", default=DEFAULT_RUNTIME_DIR)
-    parser.add_argument("--socket", default=None, help="Standard: <runtime-dir>/agent.sock")
+    parser.add_argument("--socket", default=DEFAULT_SOCKET, help="Pfad des Agent-Unix-Sockets")
     parser.add_argument("--keepalived-config", default=DEFAULT_KEEPALIVED_CONFIG)
     parser.add_argument("--probe-mark", type=_int_auto, default=DEFAULT_PROBE_MARK)
     parser.add_argument("--tunnel-table", type=int, default=DEFAULT_ROUTING_TABLE)
@@ -680,7 +681,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     runtime_dir = Path(args.runtime_dir)
-    socket_path = Path(args.socket) if args.socket else runtime_dir / "agent.sock"
+    socket_path = Path(args.socket)
     paths = AgentPaths(
         config_dir=Path(args.config_dir),
         state_dir=Path(args.state_dir),

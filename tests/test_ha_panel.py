@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -762,6 +763,77 @@ def test_peer_bundle_import_accepts_upload_and_rejects_garbage(admin_client, pan
     )
     assert response.status_code == 400
     assert "Bitte ein Peer-Paket" in response.get_data(as_text=True)
+
+
+def test_save_rolls_back_files_on_db_error_when_settings_come_from_files(
+    admin_client, panel, monkeypatch
+):
+    # Datei-Quelle: Es gibt node.json/cluster.json, aber keinen DB-Eintrag.
+    original = sample_settings()
+    ha_panel.write_config_files(panel.HA_CONFIG_DIR, original)
+    assert panel.get_setting("ha_settings", "") == ""
+    before = {
+        name: (panel.HA_CONFIG_DIR / name).read_bytes()
+        for name in ("node.json", "cluster.json")
+    }
+
+    def failing_set(key, value):
+        raise sqlite3.Error("database is locked")
+
+    monkeypatch.setattr(panel, "set_setting", failing_set)
+    response = save_form(
+        admin_client,
+        local_tunnel_file="/etc/awg-lan-panel/other.conf",
+        vrid="52",
+        expected_revision="1",
+    )
+    assert response.status_code == 500
+    assert "Datenbank" in response.get_data(as_text=True)
+    for name, data in before.items():
+        assert (panel.HA_CONFIG_DIR / name).read_bytes() == data
+    assert panel.get_setting("ha_settings", "") == ""
+
+
+def test_import_rolls_back_files_on_db_error(admin_client, panel, monkeypatch):
+    add_client(panel)
+    assert save_form(admin_client).status_code == 302
+    before = {
+        name: (panel.HA_CONFIG_DIR / name).read_bytes()
+        for name in ("node.json", "cluster.json")
+    }
+    stored_before = panel.get_setting("ha_settings", "")
+    bundle = ha_panel.peer_bundle_json(sample_settings(vrid="53"))
+
+    def failing_set(key, value):
+        raise sqlite3.Error("database is locked")
+
+    monkeypatch.setattr(panel, "set_setting", failing_set)
+    response = admin_client.post(
+        "/ha/import",
+        data={"csrf_token": csrf(admin_client), "bundle": bundle},
+    )
+    assert response.status_code == 400
+    assert "konnte nicht gespeichert werden" in response.get_data(as_text=True)
+    for name, data in before.items():
+        assert (panel.HA_CONFIG_DIR / name).read_bytes() == data
+    assert panel.get_setting("ha_settings", "") == stored_before
+
+
+def test_import_db_error_removes_newly_created_files(admin_client, panel, monkeypatch):
+    bundle = ha_panel.peer_bundle_json(sample_settings())
+
+    def failing_set(key, value):
+        raise sqlite3.Error("database is locked")
+
+    monkeypatch.setattr(panel, "set_setting", failing_set)
+    response = admin_client.post(
+        "/ha/import",
+        data={"csrf_token": csrf(admin_client), "bundle": bundle},
+    )
+    assert response.status_code == 400
+    for name in ("node.json", "cluster.json"):
+        assert not (panel.HA_CONFIG_DIR / name).exists()
+    assert panel.get_setting("ha_settings", "") == ""
 
 
 def test_peer_bundle_without_settings_redirects_to_config(admin_client, panel):

@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import os
 import shutil
+import sys
+import types
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -56,6 +58,30 @@ def test_conf_file_is_private_and_roundtrips(panel):
     assert panel.validate_conf(panel.TUNNEL_CONF.read_text(encoding="utf-8")) == normalized
 
 
+def test_allowed_ips_drops_ipv6_and_keeps_ipv4(panel):
+    out = panel.validate_conf(sample_conf())
+    assert "AllowedIPs = 0.0.0.0/0\n" in out
+    assert "::" not in out
+
+    mixed = sample_conf().replace(
+        "AllowedIPs = 0.0.0.0/0, ::/0", "AllowedIPs = 10.0.0.1/8, ::/0, 192.168.0.0/16"
+    )
+    out = panel.validate_conf(mixed)
+    assert "AllowedIPs = 10.0.0.0/8, 192.168.0.0/16\n" in out
+    assert "::" not in out
+
+
+def test_allowed_ips_rejects_ipv6_only_and_invalid_entries(panel):
+    with pytest.raises(ValueError, match="IPv4"):
+        panel.validate_conf(sample_conf().replace(
+            "AllowedIPs = 0.0.0.0/0, ::/0", "AllowedIPs = ::/0"
+        ))
+    with pytest.raises(ValueError, match="AllowedIPs"):
+        panel.validate_conf(sample_conf().replace(
+            "AllowedIPs = 0.0.0.0/0, ::/0", "AllowedIPs = 0.0.0.0/0, kein-netz"
+        ))
+
+
 # ---------------------------------------------------------------- login/UI
 
 def test_fresh_database_creates_admin_admin(panel):
@@ -79,6 +105,101 @@ def test_wrong_password_is_rejected(client, panel):
     assert response.status_code == 200
     assert b"falsch" in response.data
     assert client.get("/").status_code == 302
+
+
+@pytest.mark.parametrize("target,expected", [
+    ("/\\evil.example", "/"),
+    ("//evil.example", "/"),
+    ("https://evil.example/", "/"),
+    ("/\t/evil.example", "/"),
+    ("/settings", "/settings"),
+])
+def test_login_redirect_only_allows_local_paths(client, panel, target, expected):
+    assert client.get("/login").status_code == 200
+    with client.session_transaction() as sess:
+        token = sess["csrf_token"]
+    response = client.post(
+        "/login", query_string={"next": target},
+        data={"username": "admin", "password": "admin", "csrf_token": token},
+        follow_redirects=False,
+    )
+    assert response.status_code == 302
+    assert response.headers["Location"] == expected
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_login_throttle_exponential_lockout_and_reset(panel):
+    clock = _FakeClock()
+    throttle = panel.LoginThrottle(3, 10.0, 25.0, reset_after=60.0, clock=clock)
+    key = ("192.0.2.1", "admin")
+    throttle.failure(key)
+    throttle.failure(key)
+    assert throttle.retry_after(key) == 0.0
+    throttle.failure(key)
+    assert throttle.retry_after(key) == 10.0
+    clock.now += 10.0
+    assert throttle.retry_after(key) == 0.0
+    throttle.failure(key)
+    assert throttle.retry_after(key) == 20.0  # verdoppelt
+    clock.now += 20.0
+    throttle.failure(key)
+    assert throttle.retry_after(key) == 25.0  # gedeckelt
+    clock.now += 25.0 + 61.0
+    assert throttle.retry_after(key) == 0.0  # nach Ruhephase zurückgesetzt
+    for _ in range(2):
+        throttle.failure(key)
+    assert throttle.retry_after(key) == 0.0
+    throttle.failure(key)
+    assert throttle.retry_after(key) == 10.0
+    throttle.success(key)
+    assert throttle.retry_after(key) == 0.0
+
+
+def test_login_lockout_returns_429_without_blocking_sleep(client, panel, monkeypatch):
+    monkeypatch.setattr(panel, "LOGIN_THROTTLE", panel.LoginThrottle(3, 60.0, 120.0))
+
+    def no_sleep(*args, **kwargs):
+        raise AssertionError("Login darf den Request-Thread nicht mit sleep blockieren")
+
+    monkeypatch.setattr(panel.time, "sleep", no_sleep)
+    for _ in range(3):
+        response = login(client, panel, password="wrong")
+        assert response.status_code == 200
+        assert b"falsch" in response.data
+    response = login(client, panel, password="admin")
+    assert response.status_code == 429
+    assert b"Zu viele Fehlversuche" in response.data
+    assert client.get("/").status_code == 302
+
+
+def test_main_passes_configurable_threads_to_waitress(panel, monkeypatch):
+    captured: dict = {}
+    fake_waitress = types.ModuleType("waitress")
+    fake_waitress.serve = lambda application, **kwargs: captured.update(kwargs)
+    monkeypatch.setitem(sys.modules, "waitress", fake_waitress)
+    monkeypatch.setattr(panel, "validate_config", lambda: None)
+    monkeypatch.setattr(panel, "init_db", lambda: None)
+    monkeypatch.setattr(panel, "load_tunnel_on_start", lambda: None)
+    started: list = []
+    monkeypatch.setattr(
+        panel, "threading",
+        types.SimpleNamespace(
+            Thread=lambda **kwargs: types.SimpleNamespace(
+                start=lambda: started.append(kwargs)
+            )
+        ),
+    )
+    assert panel.main() == 0
+    assert panel.THREADS >= 8
+    assert captured["threads"] == panel.THREADS
+    assert started and started[0]["daemon"] is True
 
 
 def test_login_works_and_settings_reachable(admin_client, panel):

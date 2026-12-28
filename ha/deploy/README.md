@@ -75,9 +75,9 @@ mit echtem AmneziaWG-Tunnel** abgenommen (Keepalived 2.3.4, systemd-Unit, echter
    `python3 -m ha.ctl enable` (als erlaubter UID, standardmäßig derselbe UID
    wie der Agent, also root). Weitere Befehle: `disable`,
    `maintenance on|off`, `switch`, `reload`, `probe-now`, `status [--json]`.
-   `AWG_HA_SOCKET` oder `--socket` wählt den Socket. Mit der Unit liegt er
-   unter `/run/awg-ha-panel/agent.sock` (`RuntimeDirectory=awg-ha-panel`,
-   0700, Socket 0600).
+   `AWG_HA_SOCKET` oder `--socket` wählt den Socket. Standardmäßig – auch ohne
+   `--socket` – liegt er unter `/run/awg-ha-panel/agent.sock`
+   (`RuntimeDirectory=awg-ha-panel`, 0700, Socket 0600).
 
 ## Panel-Anbindung (Docker)
 

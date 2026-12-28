@@ -75,6 +75,7 @@ def panel(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "ALLOWED_NET", "")
     monkeypatch.setattr(module, "LAN_CIDR", "192.168.10.0/24")
     monkeypatch.setattr(module, "CLIENT_DNS", ["1.1.1.1", "9.9.9.9"])
+    module.LOGIN_THROTTLE.clear()
     module._last_counts.clear()
     module._speed_prev.clear()
     module._speed_state.clear()

@@ -1,5 +1,26 @@
 # Änderungen – AWG LAN Panel 2.2.1
 
+## Unveröffentlicht
+
+- **Login-Härtung:** Das `next`-Ziel nach erfolgreicher Anmeldung wird nur noch
+  als lokaler Pfad akzeptiert (Backslash-, protokoll- und
+  hostbezogene Ziele werden verworfen). Fehlversuche sperren die Kombination
+  aus Client-IP und Benutzername mit exponentiell wachsender Wartezeit
+  (`PANEL_LOGIN_MAX_FAILURES`, `PANEL_LOGIN_LOCKOUT`,
+  `PANEL_LOGIN_LOCKOUT_MAX`); der blockierende `sleep` im Request entfällt,
+  Waitress läuft mit `PANEL_THREADS` (Standard 8) Threads. Bei unbekanntem
+  Benutzernamen wird ein Dummy-Hash geprüft, um die Antwortzeit anzugleichen.
+- **IPv4-only:** `validate_conf` entfernt IPv6-Einträge aus `AllowedIPs`
+  (z. B. `::/0`); bleibt keine IPv4-Angabe übrig oder ist ein Eintrag
+  ungültig, wird die Konfiguration abgelehnt.
+- **HA-Rollback:** `ha/config` und `ha/import` merken sich den Zustand von
+  `node.json`/`cluster.json` und stellen ihn bei Datei- oder Datenbankfehlern
+  exakt wieder her – auch im Datei-Quelle-Fall (ohne DB-Einstellung) und wenn
+  vorher noch keine Dateien existierten.
+- **HA-Socket-Defaults vereinheitlicht:** Agent, `ha.ctl` und Unit verwenden
+  standardmäßig `/run/awg-ha-panel/agent.sock`.
+- **Tests:** Unit-Tests für alle fünf Punkte ergänzt.
+
 ## 2.2.1 – Weniger CPU-Last, VM-Betrieb dokumentiert
 
 - **HA-Probe als dauerhafter Worker:** `ha/probe_exec --loop` bleibt als ein

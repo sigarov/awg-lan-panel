@@ -258,6 +258,10 @@ The optional `.env` file can override the defaults used by `compose.yaml`.
 | `CLIENT_DNS` | `1.1.1.1, 9.9.9.9` | DNS suggestion shown on client pages |
 | `SAMPLE_INTERVAL` | `30` | Seconds between counter samples |
 | `SPEED_INTERVAL` | `2` | Seconds between speed samples while the device page is open |
+| `PANEL_THREADS` | `8` | Waitress threads serving HTTP requests |
+| `PANEL_LOGIN_MAX_FAILURES` | `5` | Failed logins per client IP and username before lockout |
+| `PANEL_LOGIN_LOCKOUT` | `30` | Initial lockout in seconds; doubles with each further failed attempt |
+| `PANEL_LOGIN_LOCKOUT_MAX` | `900` | Upper bound for the login lockout in seconds |
 | `PANEL_SECRET` | empty | Optional session signing key; if empty, a random key is generated on every start |
 | `PANEL_COOKIE_SECURE` | `0` | Set `1` when served only via HTTPS |
 | `LOG_LEVEL` | `INFO` | Log verbosity |

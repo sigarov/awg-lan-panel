@@ -227,6 +227,10 @@ Die mitgelieferte `.env.example` dokumentiert die wichtigsten Werte; eine
 | `CLIENT_DNS` | `1.1.1.1, 9.9.9.9` | DNS-Empfehlung auf der Client-Seite |
 | `SAMPLE_INTERVAL` | `30` | Sekunden zwischen Zählerproben |
 | `SPEED_INTERVAL` | `2` | Sekunden zwischen Geschwindigkeitsproben (Mbit/s), nur bei geöffneter Geräteseite |
+| `PANEL_THREADS` | `8` | Waitress-Threads für HTTP-Anfragen |
+| `PANEL_LOGIN_MAX_FAILURES` | `5` | Fehlversuche pro Client-IP und Benutzername bis zur Login-Sperre |
+| `PANEL_LOGIN_LOCKOUT` | `30` | Erste Sperrzeit in Sekunden; verdoppelt sich je weiterem Fehlversuch |
+| `PANEL_LOGIN_LOCKOUT_MAX` | `900` | Obergrenze der Login-Sperre in Sekunden |
 | `PANEL_SECRET` | leer | optionaler Session-Schlüssel; leer = zufällig je Start |
 | `PANEL_COOKIE_SECURE` | `0` | `1` hinter HTTPS-Proxy |
 | `LOG_LEVEL` | `INFO` | Logstufe |

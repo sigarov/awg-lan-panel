@@ -23,6 +23,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flask import (Flask, Response, flash, get_flashed_messages, redirect,
@@ -31,6 +32,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from ha import ipc as ha_ipc
 from ha import panel as ha_panel
+from ha.fileutil import atomic_write_bytes
 from ha.model import ClusterConfig, NodeConfig, ValidationError
 
 log = logging.getLogger("awg-lan-panel")
@@ -47,6 +49,10 @@ LAN_CIDR = os.environ.get("LAN_CIDR", "").strip()
 CLIENT_DNS = [x.strip() for x in os.environ.get("CLIENT_DNS", "1.1.1.1, 9.9.9.9").split(",") if x.strip()]
 SAMPLE_INTERVAL = max(10, int(os.environ.get("SAMPLE_INTERVAL", "30")))
 SPEED_INTERVAL = max(1, int(os.environ.get("SPEED_INTERVAL", "2")))
+THREADS = max(1, int(os.environ.get("PANEL_THREADS", "8")))
+LOGIN_MAX_FAILURES = max(1, int(os.environ.get("PANEL_LOGIN_MAX_FAILURES", "5")))
+LOGIN_LOCKOUT_BASE = max(0.0, float(os.environ.get("PANEL_LOGIN_LOCKOUT", "30")))
+LOGIN_LOCKOUT_MAX = max(LOGIN_LOCKOUT_BASE, float(os.environ.get("PANEL_LOGIN_LOCKOUT_MAX", "900")))
 FORWARD_FILE = Path("/proc/sys/net/ipv4/ip_forward")
 TUNNEL_CONF = Path(os.environ.get("PANEL_TUNNEL_CONF", str(DATA_DIR / f"{DEV}.conf")))
 PORT = 8080
@@ -58,6 +64,9 @@ WEAK_PASSWORDS = {"changeme", "change-me", "change_me", "password"}
 IFNAME_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,15}$")
 KNOWN_NEIGH_STATES = {"INCOMPLETE", "REACHABLE", "STALE", "DELAY", "PROBE", "PERMANENT", "NOARP", "FAILED"}
 DROP_IFACE_KEYS = {"preup", "postup", "predown", "postdown", "saveconfig", "dns", "table"}
+# Wird bei unbekanntem Benutzernamen geprüft, damit die Antwortzeit nicht
+# verrät, ob der Benutzername existiert (ohne im Request zu schlafen).
+_DUMMY_PASSWORD_HASH = generate_password_hash("dummy-timing-password", method="pbkdf2:sha256")
 
 app = Flask(__name__)
 app.config.update(
@@ -649,6 +658,31 @@ def validate_conf(text: str) -> str:
             raise ValueError(f"Peer {idx}: Endpoint fehlt oder ist ungültig.")
         if not pd.get("allowedips"):
             raise ValueError(f"Peer {idx}: AllowedIPs fehlt.")
+        # Das Panel routet ausschließlich IPv4. IPv6-Einträge (z. B. das in
+        # awg-router-Configs übliche ::/0) werden entfernt, statt sie
+        # ungeprüft an awg-quick weiterzureichen.
+        v4_allowed: list[str] = []
+        for entry in pd["allowedips"].split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            try:
+                network = ipaddress.ip_network(entry, strict=False)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Peer {idx}: AllowedIPs enthält eine ungültige Angabe: {entry}"
+                ) from exc
+            if network.version == 4:
+                v4_allowed.append(str(network))
+        if not v4_allowed:
+            raise ValueError(
+                f"Peer {idx}: AllowedIPs muss mindestens eine IPv4-Angabe enthalten "
+                "(IPv6 wird nicht unterstützt)."
+            )
+        fields[:] = [
+            (k, ", ".join(v4_allowed) if k.lower() == "allowedips" else v)
+            for k, v in fields
+        ]
 
     lines = ["# Von awg-router importiert – wird vom AWG LAN Panel verwaltet.", "[Interface]"]
     lines += [f"{k} = {v}" for k, v in interfaces[0]]
@@ -823,6 +857,87 @@ def current_user() -> str | None:
     return session.get("user")
 
 
+def _safe_next_target(nxt: str) -> str:
+    """Nur lokale absolute Pfade als Redirect-Ziel zulassen."""
+    if not nxt.startswith("/") or nxt.startswith("//") or "\\" in nxt:
+        return url_for("index")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in nxt):
+        return url_for("index")
+    parsed = urlsplit(nxt)
+    if parsed.scheme or parsed.netloc:
+        return url_for("index")
+    return nxt
+
+
+class LoginThrottle:
+    """Sperrt einen Schlüssel (Client-IP, Benutzername) nach Fehlversuchen.
+
+    Der Zustand liegt im Speicher und blockiert keinen Request-Thread: Ein
+    gesperrter Schlüssel wird sofort mit 429 beantwortet. Ab der Grenze
+    verdoppelt sich die Sperrzeit mit jedem weiteren Fehlversuch bis
+    ``max_seconds``. Nach ``reset_after`` Sekunden ohne Fehlversuch beginnt
+    die Zählung von vorn.
+    """
+
+    def __init__(
+        self,
+        max_failures: int,
+        base_seconds: float,
+        max_seconds: float,
+        *,
+        reset_after: float = 3600.0,
+        clock=time.monotonic,
+        max_entries: int = 4096,
+    ) -> None:
+        self.max_failures = max(1, int(max_failures))
+        self.base_seconds = max(0.0, float(base_seconds))
+        self.max_seconds = max(self.base_seconds, float(max_seconds))
+        self.reset_after = max(0.0, float(reset_after))
+        self._clock = clock
+        self._max_entries = max(1, int(max_entries))
+        self._lock = threading.Lock()
+        # key -> (Fehlversuche, Zeitpunkt des letzten Fehlversuchs, gesperrt bis)
+        self._entries: dict[object, tuple[int, float, float]] = {}
+
+    def retry_after(self, key: object) -> float:
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return 0.0
+            failures, last_failure, locked_until = entry
+            if locked_until <= now and now - last_failure > self.reset_after:
+                del self._entries[key]
+                return 0.0
+            return max(0.0, locked_until - now)
+
+    def failure(self, key: object) -> None:
+        now = self._clock()
+        with self._lock:
+            failures, last_failure, _locked_until = self._entries.get(key, (0, now, 0.0))
+            if now - last_failure > self.reset_after:
+                failures = 0
+            failures += 1
+            locked_until = 0.0
+            if failures >= self.max_failures and self.base_seconds > 0:
+                exponent = min(failures - self.max_failures, 20)
+                locked_until = now + min(self.max_seconds, self.base_seconds * (2 ** exponent))
+            self._entries[key] = (failures, now, locked_until)
+            if len(self._entries) > self._max_entries:
+                self._entries = {k: v for k, v in self._entries.items() if v[2] > now}
+
+    def success(self, key: object) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+LOGIN_THROTTLE = LoginThrottle(LOGIN_MAX_FAILURES, LOGIN_LOCKOUT_BASE, LOGIN_LOCKOUT_MAX)
+
+
 @app.before_request
 def guard():
     if request.endpoint in ("healthz", "login"):
@@ -920,25 +1035,33 @@ def login():
     if current_user():
         return redirect(url_for("index"))
     error = ""
+    status = 200
     if request.method == "POST":
         if not _csrf_ok():
             return _error("Ungültiges oder fehlendes CSRF-Token. Seite neu laden.", 400)
         username = request.form.get("username", "")
         password = request.form.get("password", "")
-        with db() as conn:
-            row = conn.execute("SELECT username,password_hash FROM users WHERE username=?", (username,)).fetchone()
-        if row and check_password_hash(row["password_hash"], password):
-            session.clear()
-            session["user"] = row["username"]
-            session["csrf_token"] = secrets.token_urlsafe(32)
-            nxt = request.args.get("next", "")
-            if not nxt.startswith("/") or nxt.startswith("//"):
-                nxt = url_for("index")
-            return redirect(nxt)
-        error = "Benutzername oder Passwort ist falsch."
-        time.sleep(0.3)
+        throttle_key = (request.remote_addr or "-", username)
+        retry_after = LOGIN_THROTTLE.retry_after(throttle_key)
+        if retry_after > 0:
+            error = (f"Zu viele Fehlversuche. Bitte in {int(retry_after) + 1} Sekunden "
+                     "erneut versuchen.")
+            status = 429
+        else:
+            with db() as conn:
+                row = conn.execute("SELECT username,password_hash FROM users WHERE username=?", (username,)).fetchone()
+            password_ok = check_password_hash(row["password_hash"] if row else _DUMMY_PASSWORD_HASH, password)
+            if row and password_ok:
+                LOGIN_THROTTLE.success(throttle_key)
+                session.clear()
+                session["user"] = row["username"]
+                session["csrf_token"] = secrets.token_urlsafe(32)
+                nxt = _safe_next_target(request.args.get("next", ""))
+                return redirect(nxt)
+            LOGIN_THROTTLE.failure(throttle_key)
+            error = "Benutzername oder Passwort ist falsch."
     token = csrf_token()
-    return render_template_string(page("Anmelden", f"""
+    body = render_template_string(page("Anmelden", f"""
 <div class=card style="max-width:420px;margin:2em auto">
 <h1>Anmelden</h1>
 {'<div class=flash>'+_esc(error)+'</div>' if error else ''}
@@ -950,6 +1073,7 @@ def login():
 </form>
 <p class=small>Erststart: <code>admin</code> / <code>admin</code>. Das Passwort kann in den Einstellungen geändert werden.</p>
 </div>"""))
+    return (body, status) if status != 200 else body
 
 
 @app.post("/logout")
@@ -1486,6 +1610,32 @@ def _ha_file_pair() -> tuple[tuple[NodeConfig, ClusterConfig] | None, str | None
         return None, f"Vorhandene HA-Konfigurationsdateien sind ungültig: {exc}"
 
 
+def _ha_files_snapshot() -> dict[str, bytes | None]:
+    """Merkt sich die HA-Dateien, damit sie bei einem Fehler exakt zurückrollen."""
+    snapshot: dict[str, bytes | None] = {}
+    for name in ("node.json", "cluster.json"):
+        try:
+            snapshot[name] = (HA_CONFIG_DIR / name).read_bytes()
+        except FileNotFoundError:
+            snapshot[name] = None
+    return snapshot
+
+
+def _ha_files_restore(snapshot: dict[str, bytes | None]) -> bool:
+    restored = True
+    for name, data in snapshot.items():
+        path = HA_CONFIG_DIR / name
+        try:
+            if data is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_write_bytes(path, data, mode=ha_panel.CONFIG_FILE_MODE)
+        except OSError:
+            log.exception("HA-Datei %s konnte nicht zurückgerollt werden", path)
+            restored = False
+    return restored
+
+
 def _ha_default_values() -> dict[str, str]:
     lan_cidr = ""
     if LAN_CIDR.strip():
@@ -1964,8 +2114,18 @@ def ha_config_save():
                 error=f"Konfiguration nicht gespeichert: {exc}", status_code=400,
             )
         try:
+            snapshot = _ha_files_snapshot()
+        except OSError as exc:
+            log.exception("HA-Konfigurationsdateien konnten nicht gelesen werden")
+            return _ha_config_response(
+                submitted, previous.revision if previous is not None else None,
+                error=f"Konfigurationsdateien konnten nicht gelesen werden: {exc}",
+                status_code=500,
+            )
+        try:
             changed = ha_panel.write_config_files(HA_CONFIG_DIR, new_settings)
         except OSError as exc:
+            _ha_files_restore(snapshot)
             log.exception("HA-Konfigurationsdateien konnten nicht geschrieben werden")
             return _ha_config_response(
                 submitted, previous.revision if previous is not None else None,
@@ -1976,11 +2136,8 @@ def ha_config_save():
             set_setting("ha_settings", new_settings.to_json())
         except sqlite3.Error as exc:
             log.exception("HA-Einstellungen konnten nicht gespeichert werden")
-            if settings is not None:
-                try:
-                    ha_panel.write_config_files(HA_CONFIG_DIR, settings)
-                except OSError:
-                    log.exception("HA-Dateien konnten nach Datenbankfehler nicht zurückgeschrieben werden")
+            if not _ha_files_restore(snapshot):
+                log.error("HA-Dateien konnten nach Datenbankfehler nicht vollständig zurückgeschrieben werden")
             return _ha_config_response(
                 submitted, previous.revision if previous is not None else None,
                 error=f"HA-Einstellungen konnten nicht in der Datenbank gespeichert werden: {exc}",
@@ -2090,9 +2247,16 @@ def ha_import():
         except ValidationError as exc:
             return render_error(f"Peer-Paket nicht übernommen: {exc}")
         try:
+            snapshot = _ha_files_snapshot()
+        except OSError as exc:
+            log.exception("HA-Konfigurationsdateien konnten nicht gelesen werden")
+            return render_error(f"Peer-Paket konnte nicht gespeichert werden: {exc}")
+        try:
             ha_panel.write_config_files(HA_CONFIG_DIR, imported)
             set_setting("ha_settings", imported.to_json())
         except (OSError, sqlite3.Error) as exc:
+            if not _ha_files_restore(snapshot):
+                log.error("HA-Dateien konnten nach Fehler nicht vollständig zurückgeschrieben werden")
             log.exception("Peer-Paket konnte nicht gespeichert werden")
             return render_error(f"Peer-Paket konnte nicht gespeichert werden: {exc}")
     flash(f"Peer-Paket übernommen (Revision {imported.cluster.revision}).")
@@ -2133,7 +2297,7 @@ def main() -> int:
         return 1
     threading.Thread(target=sampler_loop, daemon=True, name="traffic-sampler").start()
     log.info("AWG LAN Panel hört auf http://0.0.0.0:%d (Tunnel %s, LAN %s)", PORT, DEV, LAN_DEV)
-    serve(app, host="0.0.0.0", port=PORT, threads=4, ident="awg-lan-panel")
+    serve(app, host="0.0.0.0", port=PORT, threads=THREADS, ident="awg-lan-panel")
     return 0
 
 

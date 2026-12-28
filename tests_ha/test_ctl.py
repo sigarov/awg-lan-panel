@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from ha import ctl
+from ha import agent as ha_agent
 from ha.agentstate import AgentState
 from ha.ipc import IpcClientError
 from ha.state import HealthState, VrrpRole
@@ -88,6 +90,24 @@ def test_ctl_main_translates_maintenance_on_off(monkeypatch):
     assert ctl.main(["maintenance", "on"]) == 0
     assert ctl.main(["maintenance", "off"]) == 0
     assert seen == [("maintenance", {"active": True}), ("maintenance", {"active": False})]
+
+
+def test_socket_defaults_match_unit(monkeypatch):
+    expected = "/run/awg-ha-panel/agent.sock"
+    root = Path(__file__).resolve().parents[1]
+    unit = (root / "ha" / "deploy" / "awg-lan-panel-ha-agent.service").read_text(encoding="utf-8")
+    assert ctl.DEFAULT_SOCKET == expected
+    assert ha_agent.DEFAULT_SOCKET == expected
+    assert ha_agent.build_parser().parse_args([]).socket == expected
+    assert f"--socket {expected}" in unit
+
+    monkeypatch.delenv("AWG_HA_SOCKET", raising=False)
+    seen: list[str] = []
+    monkeypatch.setattr(
+        ctl, "call", lambda socket, command, args, timeout: seen.append(socket) or {}
+    )
+    assert ctl.main(["status"]) == 0
+    assert seen == [expected]
 
 
 def test_build_status_handles_unknown_health_and_disabled(make_node_obj, make_cluster_obj):

@@ -3,7 +3,7 @@
 Beispiele::
 
     python -m ha.ctl status
-    python -m ha.ctl --socket /run/awg-lan-panel-ha/agent.sock enable
+    python -m ha.ctl --socket /run/awg-ha-panel/agent.sock enable
     python -m ha.ctl disable
     python -m ha.ctl maintenance on
     python -m ha.ctl switch
@@ -21,7 +21,7 @@ from typing import Any
 
 from .ipc import IpcClientError, call
 
-DEFAULT_SOCKET = "/run/awg-lan-panel-ha/agent.sock"
+DEFAULT_SOCKET = "/run/awg-ha-panel/agent.sock"
 
 
 def _fmt_number(value: Any, digits: int = 1) -> str:
