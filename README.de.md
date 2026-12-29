@@ -48,7 +48,7 @@ Docker-Hub-Image (kein lokaler Build nötig). Wer aus dem Quellcode bauen will:
 `docker build -t sigarov/awg-lan-panel:2.3.0 .`
 
 Aktueller Digest von `2.3.0` und `latest`:
-`sha256:c5669919b9b5bdceb95a6af2497edc495b9f7451b919328f4cc6eba22b5f640a`.
+`sha256:2a34a2f9cc172af8ead3408eb879bf39d78e6e1b93048bf758adaf74516b09d3`.
 
 ## Funktionen
 

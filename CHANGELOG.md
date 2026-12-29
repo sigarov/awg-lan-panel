@@ -2,7 +2,8 @@
 
 ## 2.3.0 – Eigene Gerätenamen mit HA-Abgleich
 
-Docker-Image: `sigarov/awg-lan-panel:2.3.0` und `latest` (amd64/arm64).
+Docker-Image: `sigarov/awg-lan-panel:2.3.0` und `latest` (amd64/arm64),
+Digest `sha256:2a34a2f9cc172af8ead3408eb879bf39d78e6e1b93048bf758adaf74516b09d3`.
 
 - **Eigene Gerätenamen:** In der Hostname-Spalte der Geräteseite lässt sich pro
   Gerät ein Anzeigename eintragen (max. 64 Zeichen nach Trim, Unicode und
