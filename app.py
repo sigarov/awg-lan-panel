@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -38,7 +38,7 @@ from ha import common as ha_common
 from ha import ipc as ha_ipc
 from ha import panel as ha_panel
 from ha.fileutil import atomic_write_bytes
-from ha.model import ClusterConfig, NodeConfig, ValidationError
+from ha.model import ClusterConfig, NodeConfig, ValidationError, normalize_device_name
 
 log = logging.getLogger("awg-lan-panel")
 
@@ -153,6 +153,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS clients (ip TEXT PRIMARY KEY, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS device_names (ip TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS traffic (client_ip TEXT NOT NULL, day TEXT NOT NULL,
     up_bytes INTEGER NOT NULL DEFAULT 0, down_bytes INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (client_ip, day));
@@ -227,6 +228,46 @@ def _read_legacy_list() -> list[str]:
 def read_list() -> list[str]:
     with db() as conn:
         return [row["ip"] for row in conn.execute("SELECT ip FROM clients ORDER BY rowid")]
+
+
+def _all_device_names() -> dict[str, str]:
+    with db() as conn:
+        return {
+            row["ip"]: row["name"]
+            for row in conn.execute("SELECT ip, name FROM device_names ORDER BY ip")
+        }
+
+
+def read_names() -> dict[str, str]:
+    """Eigene Gerätenamen; Waisen (IP nicht in clients) werden ignoriert."""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT n.ip, n.name FROM device_names n "
+            "JOIN clients c ON c.ip = n.ip ORDER BY n.ip"
+        )
+        return {row["ip"]: row["name"] for row in rows}
+
+
+def set_device_name(ip: str, name: str) -> None:
+    with db() as conn:
+        conn.execute("INSERT OR REPLACE INTO device_names(ip, name) VALUES(?,?)", (ip, name))
+
+
+def clear_device_name(ip: str) -> None:
+    with db() as conn:
+        conn.execute("DELETE FROM device_names WHERE ip=?", (ip,))
+
+
+def _restore_names_conn(conn, names: dict[str, str]) -> None:
+    conn.execute("DELETE FROM device_names")
+    conn.executemany(
+        "INSERT INTO device_names(ip, name) VALUES(?,?)", sorted(names.items())
+    )
+
+
+def _replace_device_names(names: dict[str, str]) -> None:
+    with db() as conn:
+        _restore_names_conn(conn, names)
 
 
 def _write_legacy(ips: list[str]) -> None:
@@ -660,11 +701,8 @@ def apply_rules(ips: list[str] | None = None, *, refresh_rules: bool = True) -> 
 def _replace_clients(old_ips: list[str], new_ips: list[str]) -> None:
     """Persist the list and reapply rules; roll back on failure."""
     sample_counters()
-    with db() as conn:
-        if new_ips != old_ips:
-            conn.execute("DELETE FROM clients")
-            conn.executemany("INSERT INTO clients(ip,created_at) VALUES(?,?)",
-                             [(ip, _now_iso()) for ip in new_ips])
+    old_names = _all_device_names()
+    _write_clients_db(old_ips, new_ips)
     try:
         _write_legacy(new_ips)
         apply_rules(new_ips)
@@ -674,12 +712,24 @@ def _replace_clients(old_ips: list[str], new_ips: list[str]) -> None:
             conn.execute("DELETE FROM clients")
             conn.executemany("INSERT INTO clients(ip,created_at) VALUES(?,?)",
                              [(ip, _now_iso()) for ip in old_ips])
+            _restore_names_conn(conn, old_names)
         try:
             _write_legacy(old_ips)
             apply_rules(old_ips)
         except Exception:
             log.exception("Rollback fehlgeschlagen")
         raise
+
+
+def _write_clients_db(old_ips: list[str], new_ips: list[str]) -> None:
+    """Aktualisiert die Geräteliste; Namen entfernter Geräte werden gelöscht."""
+    with db() as conn:
+        if new_ips != old_ips:
+            conn.execute("DELETE FROM clients")
+            conn.executemany("INSERT INTO clients(ip,created_at) VALUES(?,?)",
+                             [(ip, _now_iso()) for ip in new_ips])
+            for ip in set(old_ips) - set(new_ips):
+                conn.execute("DELETE FROM device_names WHERE ip=?", (ip,))
 
 
 # --------------------------------------------------------------------------
@@ -1153,6 +1203,9 @@ thead th{vertical-align:bottom;line-height:1.2}
 .confirm-box{margin-top:.55em;max-width:300px;background:#fde8e7;border-left:3px solid #b42318;padding:.5em .65em;border-radius:4px;font-size:13px}
 .confirm-box .actions{margin-top:.4em}
 .confirm-box a.btn{background:#64748b}
+.device-name-form{display:flex;gap:.3em;align-items:center;margin-top:.3em;flex-wrap:wrap}
+.device-name-form input[type=text]{min-width:8em;flex:1;padding:.3em .45em;font-size:13px}
+.device-name-form button{padding:.32em .55em;font-size:12.5px}
 """
 
 
@@ -1251,7 +1304,7 @@ def _fmt_volume(stats: dict[str, int]) -> str:
 
 
 def _period_from_form() -> str:
-    value = request.form.get("period", "7d")
+    value = request.form.get("period") or request.args.get("period") or "7d"
     return value if value in ("7d", "30d", "all") else "7d"
 
 
@@ -1267,6 +1320,7 @@ def index():
     confirm_del = request.args.get("confirm_del", "")
     speeds = speed_snapshot()
     hosts = hostnames(ips)
+    names = read_names()
 
     def host_for(ip: str) -> str:
         return hosts.get(ip, "")
@@ -1282,9 +1336,18 @@ def index():
         else:
             seen, colour = f"gesehen ({state.lower()})", "#16794a"
         tr = traffic_for(ip)
+        custom_name = names.get(ip, "")
+        rdns = host_for(ip)
+        display_name = custom_name or rdns
+        name_extra = (
+            f"<div class='small'>Reverse-DNS: {_esc(rdns)}</div>"
+            if custom_name and rdns else ""
+        )
         hidden = (f"<input type=hidden name=csrf_token value='{_esc(token)}'>"
                   f"<input type=hidden name=ip value='{_esc(ip)}'>"
                   f"<input type=hidden name=period value='{_esc(period)}'>")
+        name_hidden = (f"<input type=hidden name=csrf_token value='{_esc(token)}'>"
+                       f"<input type=hidden name=ip value='{_esc(ip)}'>")
         if confirm_del == ip:
             actions = (
                 "<div class=confirm-box><b>Wirklich entfernen?</b> Das Gerät verliert sofort die Tunnelverbindung."
@@ -1305,8 +1368,16 @@ def index():
                 "<button type=submit class=danger>Entfernen</button></form>"
                 "</div>"
             )
+        name_cell = (
+            f"{_esc(display_name)}{name_extra}"
+            f"<form method=post action='{url_for('device_name', period=period)}' class=device-name-form>{name_hidden}"
+            f"<input type=text name=name value='{_esc(custom_name)}' "
+            f"placeholder='{_esc(rdns or 'Reverse-DNS')}' maxlength=64 "
+            f"aria-label='Eigener Name für {_esc(ip)}'>"
+            "<button type=submit class=secondary>Speichern</button></form>"
+        )
         rows += (
-            f"<tr><td><b>{_esc(ip)}</b>{actions}</td><td>{_esc(host_for(ip))}</td>"
+            f"<tr><td><b>{_esc(ip)}</b>{actions}</td><td>{name_cell}</td>"
             f"<td style='color:{colour}'>{_esc(seen)}</td>"
             f"<td>{_fmt_volume(tr['today'])}</td><td class=period-cell>{_fmt_volume(tr[period_key])}</td>"
             f"{_speed_cell(ip, speeds)}</tr>"
@@ -1314,7 +1385,7 @@ def index():
     if not rows:
         rows = "<tr><td colspan=6 class=muted>Noch keine Geräte eingetragen.</td></tr>"
     opts = "".join(
-        f"<option value='{_esc(ip)}'>{_esc(ip)} {_esc(host_for(ip))}</option>"
+        f"<option value='{_esc(ip)}'>{_esc(ip)} {_esc(names.get(ip) or host_for(ip))}</option>"
         for ip, state in nb.items() if ip not in ips and state not in ("FAILED", "INCOMPLETE")
     )
     period_options = "".join(
@@ -1347,13 +1418,28 @@ def index():
 <p class=small>Vorschläge stammen aus der ARP-Tabelle des Hosts und können veraltet sein.</p></div>"""
     return render_template_string(page(
         "Geräte", body,
-        extra_head=f"<meta http-equiv=refresh content=60><script src='{url_for('speed_js')}' defer></script>",
+        extra_head=f"<meta http-equiv=refresh content=60 data-auto-refresh><script src='{url_for('speed_js')}' defer></script>",
     ))
 
 
 SPEED_JS = r"""
 (function () {
   "use strict";
+  var autoRefresh = document.querySelector("meta[data-auto-refresh]");
+  var nameDirty = false;
+  function pauseAutoRefresh() {
+    if (autoRefresh && autoRefresh.parentNode) autoRefresh.parentNode.removeChild(autoRefresh);
+  }
+  function resumeAutoRefresh() {
+    if (!nameDirty && autoRefresh && !autoRefresh.parentNode) document.head.appendChild(autoRefresh);
+  }
+  document.querySelectorAll("form.device-name-form").forEach(function (form) {
+    form.addEventListener("focusin", pauseAutoRefresh);
+    form.addEventListener("input", function () { nameDirty = true; pauseAutoRefresh(); });
+    form.addEventListener("focusout", function () {
+      setTimeout(function () { if (!form.contains(document.activeElement)) resumeAutoRefresh(); }, 0);
+    });
+  });
   var period = document.getElementById("period");
   if (period) {
     period.addEventListener("change", function () { if (period.form) period.form.submit(); });
@@ -1440,6 +1526,45 @@ def delete():
                 flash(f"Gerät konnte nicht entfernt werden: {exc}", "error")
                 return redirect(url_for("index", period=period))
             log.info("Gerät %s entfernt", ip)
+    return redirect(url_for("index", period=period))
+
+
+@app.post("/device/name")
+def device_name():
+    period = _period_from_form()
+    try:
+        ip = str(ipaddress.IPv4Address((request.form.get("ip") or "").strip()))
+    except ValueError:
+        return _error("Ungültige IPv4-Adresse.", 400)
+    raw = request.form.get("name") or ""
+    if not raw.strip():
+        name = ""
+    else:
+        try:
+            name = normalize_device_name(raw)
+        except ValidationError as exc:
+            return _error(str(exc), 400)
+    with STATE_LOCK:
+        ips = read_list()
+        if ip not in ips:
+            return _error("Unbekanntes Gerät.", 400)
+        names = read_names()
+        if names.get(ip, "") == name:
+            return redirect(url_for("index", period=period))
+        snapshot = _all_device_names()
+        try:
+            if name:
+                set_device_name(ip, name)
+            else:
+                clear_device_name(ip)
+            ha_sync_devices(ips)
+        except (OSError, PanelError, sqlite3.Error) as exc:
+            with db() as conn:
+                _restore_names_conn(conn, snapshot)
+            log.exception("Gerätename für %s konnte nicht gespeichert werden", ip)
+            flash(f"Name konnte nicht gespeichert werden: {exc}", "error")
+            return redirect(url_for("index", period=period))
+        log.info("Gerätename für %s %s", ip, "gesetzt" if name else "gelöscht")
     return redirect(url_for("index", period=period))
 
 
@@ -1859,8 +1984,8 @@ def _ha_values_from_form(form) -> dict[str, str]:
     return {key: value for key, value in form.items() if isinstance(value, str)}
 
 
-def ha_sync_devices(ips: list[str]) -> None:
-    """Übernimmt die Panel-Geräteliste in ``cluster.devices`` (mit neuer Revision)."""
+def ha_sync_devices(ips: list[str], *, names: Mapping[str, str] | None = None) -> None:
+    """Übernimmt Geräteliste und eigene Namen in den Cluster (eine Revision)."""
     raw = get_setting("ha_settings", "")
     if not raw:
         return
@@ -1868,10 +1993,26 @@ def ha_sync_devices(ips: list[str]) -> None:
         settings = ha_panel.HaPanelSettings.from_json(raw)
     except ValidationError as exc:
         raise PanelError(f"HA-Einstellungen sind unlesbar: {exc}") from exc
-    if list(settings.cluster.devices) == list(ips):
+    ip_list = list(ips)
+    if names is None:
+        names = read_names()
+    ip_set = set(ip_list)
+    name_map = {
+        ip: name for ip, name in names.items()
+        if ip in ip_set and isinstance(name, str) and name
+    }
+    if (list(settings.cluster.devices) == ip_list
+            and dict(settings.cluster.device_names) == name_map):
         return
     try:
-        cluster = settings.cluster.with_devices(ips, settings.cluster.revision + 1)
+        raw_cluster = settings.cluster.to_dict()
+        raw_cluster["devices"] = ip_list
+        raw_cluster["revision"] = settings.cluster.revision + 1
+        if name_map:
+            raw_cluster["device_names"] = name_map
+        else:
+            raw_cluster.pop("device_names", None)
+        cluster = ClusterConfig.from_dict(raw_cluster)
         updated = ha_panel.HaPanelSettings(
             local=settings.local, peer=settings.peer, cluster=cluster,
             vip_pool=settings.vip_pool,
@@ -1879,7 +2020,7 @@ def ha_sync_devices(ips: list[str]) -> None:
     except ValidationError as exc:
         raise PanelError(f"HA-Konfiguration: {exc}") from exc
     _ha_store_settings(updated, rollback=settings)
-    log.info("HA-Konfiguration: Geräteliste übernommen, Revision %d", cluster.revision)
+    log.info("HA-Konfiguration: Geräteliste/Namen übernommen, Revision %d", cluster.revision)
     _ha_push_sync(updated)
 
 
@@ -1927,6 +2068,15 @@ def _sync_rate_ok(remote: str) -> bool:
 
 def _sync_devices_key(devices: Sequence[str]) -> str:
     return ",".join(sorted(devices))
+
+
+def _sync_names_key(names) -> str:
+    """Deterministischer Schlüssel für den Tie-Break beim Abgleich."""
+    pairs = list(names.items()) if isinstance(names, Mapping) else list(names)
+    items = sorted((str(ip), str(name)) for ip, name in pairs)
+    if not items:
+        return ""
+    return json.dumps(items, separators=(",", ":"), ensure_ascii=False)
 
 
 def _ha_push_sync(settings: ha_panel.HaPanelSettings) -> None:
@@ -2044,19 +2194,40 @@ def ha_sync_receive():
         current, _ = _ha_stored_settings()
         if current is None:
             return {"ok": False, "error": "HA ist auf dieser Node nicht konfiguriert."}, 404
-        incoming = (cluster.revision, _sync_devices_key(cluster.devices))
-        local = (current.cluster.revision, _sync_devices_key(current.cluster.devices))
+        incoming = (cluster.revision, _sync_devices_key(cluster.devices),
+                    _sync_names_key(cluster.device_names))
+        local = (current.cluster.revision, _sync_devices_key(current.cluster.devices),
+                 _sync_names_key(current.cluster.device_names))
         if incoming <= local:
             return {"ok": True, "adopted": False, "revision": current.cluster.revision}
         target_revision = (
             cluster.revision if cluster.revision > current.cluster.revision
             else current.cluster.revision + 1
         )
+        old_ips = read_list()
+        old_names = _all_device_names()
+        new_ips = list(cluster.devices)
+        devices_changed = new_ips != old_ips
         try:
-            if list(cluster.devices) != read_list():
-                _replace_clients(read_list(), list(cluster.devices))
+            if devices_changed:
+                sample_counters()
+                _write_clients_db(old_ips, new_ips)
+                _write_legacy(new_ips)
+                apply_rules(new_ips)
+            _replace_device_names(dict(cluster.device_names))
             _ha_adopt_cluster(cluster, target_revision)
         except (ValueError, PanelError, OSError, sqlite3.Error):
+            with db() as conn:
+                conn.execute("DELETE FROM clients")
+                conn.executemany("INSERT INTO clients(ip,created_at) VALUES(?,?)",
+                                 [(ip, _now_iso()) for ip in old_ips])
+                _restore_names_conn(conn, old_names)
+            if devices_changed:
+                try:
+                    _write_legacy(old_ips)
+                    apply_rules(old_ips)
+                except Exception:
+                    log.exception("HA-Sync: Rollback der Geräteregeln fehlgeschlagen")
             log.exception("HA-Sync: Übernahme der Cluster-Konfiguration fehlgeschlagen")
             return {"ok": False, "error": "Übernahme der HA-Konfiguration fehlgeschlagen."}, 400
         updated, _ = _ha_stored_settings()
@@ -2504,8 +2675,14 @@ def ha_config_save():
                 return _ha_config_response(submitted, current_revision if previous else None,
                                            error=message, status_code=409)
         try:
+            names = read_names()
+            if settings is None and previous is not None:
+                merged_names = dict(previous.device_names)
+                merged_names.update(names)
+                names = merged_names
             new_settings = ha_panel.form_to_settings(
-                submitted, devices=read_list(), previous_cluster=previous
+                submitted, devices=read_list(), previous_cluster=previous,
+                device_names=names,
             )
         except ValidationError as exc:
             return _ha_config_response(
@@ -2652,10 +2829,14 @@ def ha_import():
         except OSError as exc:
             log.exception("HA-Konfigurationsdateien konnten nicht gelesen werden")
             return render_error(f"Peer-Paket konnte nicht gespeichert werden: {exc}")
+        old_names = _all_device_names()
         try:
+            _replace_device_names(dict(imported.cluster.device_names))
             ha_panel.write_config_files(HA_CONFIG_DIR, imported)
             set_setting("ha_settings", imported.to_json())
         except (OSError, sqlite3.Error) as exc:
+            with db() as conn:
+                _restore_names_conn(conn, old_names)
             if not _ha_files_restore(snapshot):
                 log.error("HA-Dateien konnten nach Fehler nicht vollständig zurückgeschrieben werden")
             log.exception("Peer-Paket konnte nicht gespeichert werden")

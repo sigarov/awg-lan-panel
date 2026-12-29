@@ -26,7 +26,7 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -179,6 +179,11 @@ def _probe_signature(cluster: ClusterConfig) -> tuple:
         cluster.probe_fall,
         cluster.probe_rise,
     )
+
+
+def _without_device_names(cluster: ClusterConfig) -> ClusterConfig:
+    """Betriebliche Sicht auf die Cluster-Konfiguration (ohne Revision/Namen)."""
+    return replace(cluster, device_names=(), revision=0)
 
 
 def _apply_identity(
@@ -429,7 +434,14 @@ class Agent:
                     if self.last_errors["config"] is not None:
                         self.last_errors["config"] = None
                     if node != self.node or cluster != self.cluster:
-                        switched = True
+                        # Reine Anzeigenamen (samt Revisionsbump) sind für
+                        # Keepalived/Routing/Probe irrelevant: Konfiguration
+                        # übernehmen, aber keine Dienste neu anwenden.
+                        operational_change = (
+                            node != self.node
+                            or _without_device_names(cluster) != _without_device_names(self.cluster)
+                        )
+                        switched = operational_change
                         dirty = self._switch_config(node, cluster, now) or dirty
 
             retry_keepalived = (

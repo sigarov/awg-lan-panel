@@ -1,7 +1,7 @@
 [![CI](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml)
 # AWG LAN Panel
 
-**Version 2.2.3** · [Source code](https://github.com/sigarov/awg-lan-panel) · [Deutsch](README.de.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
+**Version 2.3.0** · [Source code](https://github.com/sigarov/awg-lan-panel) · [Deutsch](README.de.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
 
 A small, self-hosted web panel that routes **selected LAN devices** through an
 **AmneziaWG client tunnel** on a Linux host. You choose devices by IPv4 address
@@ -32,7 +32,7 @@ LAN device ──gateway──▶ Ubuntu host (panel + awglan client) ──▶ 
 The published image is **[sigarov/awg-lan-panel](https://hub.docker.com/r/sigarov/awg-lan-panel)**:
 
 ```bash
-docker pull sigarov/awg-lan-panel:2.2.3   # pinned
+docker pull sigarov/awg-lan-panel:2.3.0   # pinned
 # or
 docker pull sigarov/awg-lan-panel:latest
 ```
@@ -42,8 +42,8 @@ docker pull sigarov/awg-lan-panel:latest
   `amneziawg-go` (userspace tunnel fallback), `iproute2`, `iptables`,
   `conntrack`, Python 3.14, Flask and Waitress
 - Current digest: `sha256:c5669919b9b5bdceb95a6af2497edc495b9f7451b919328f4cc6eba22b5f640a`
-- `2.2.3` is pinned; `latest` currently points to the same image
-- Older tags `1.0.0`–`2.2.2` remain available (`2.1.2` and earlier without HA)
+- `2.3.0` is pinned; `latest` currently points to the same image
+- Older tags `1.0.0`–`2.2.3` remain available (`2.1.2` and earlier without HA)
 
 ## Features
 
@@ -70,6 +70,11 @@ docker pull sigarov/awg-lan-panel:latest
   in the settings. No forced password change.
 - **Per-device client configuration page** — shows the IPv4 address, subnet
   mask, gateway (host), DNS suggestion and IPv6 note.
+- **Custom device names** — enter an optional display name per device directly
+  in the hostname column (up to 64 characters, Unicode and spaces allowed).
+  Leaving it empty falls back to reverse DNS. The name is display-only and does
+  not change routing, tunnel or client configuration; with HA enabled it is
+  synced to the peer panel.
 - **Self-healing rules** — every 30 seconds `ip_forward`, NAT rules, `ip rule`s,
   table routes and the accounting chain are checked and repaired if needed.
   “Reparieren” resets a device's conntrack entries and reapplies rules.
@@ -118,7 +123,7 @@ Alternatively, use this standalone `compose.yaml` with the published image:
 ```yaml
 services:
   awg-lan-panel:
-    image: sigarov/awg-lan-panel:2.2.3
+    image: sigarov/awg-lan-panel:2.3.0
     container_name: awg-lan-panel
     restart: unless-stopped
     init: true
@@ -167,7 +172,7 @@ shows the values to enter on the device.
 To build the image from source instead of pulling it:
 
 ```bash
-docker build -t sigarov/awg-lan-panel:2.2.3 .
+docker build -t sigarov/awg-lan-panel:2.3.0 .
 ```
 
 ## High availability (HA, optional)
@@ -240,13 +245,13 @@ Validation status:
   the unit tests also pass.
 - The `auto_return=false` hold behavior in a real two-node pair, packet-loss
   and timing tests in a real two-node pair remain open.
-- Changes to the device list or the HA configuration are pushed to the peer
-  panel automatically via `POST /ha/sync`. The payload is signed with an HMAC
-  over `PANEL_SYNC_SECRET` (fallback `PANEL_SECRET`); both nodes need the same
-  value and the same `PANEL_PORT`. Only a strictly greater (revision, device
-  list) pair is adopted, so simultaneous changes cannot ping-pong. Without a
-  shared secret, sync stays off (fail-closed). Manual peer-bundle import
-  remains available as a fallback.
+- Changes to the device list, custom device names or the HA configuration are
+  pushed to the peer panel automatically via `POST /ha/sync`. The payload is
+  signed with an HMAC over `PANEL_SYNC_SECRET` (fallback `PANEL_SECRET`); both
+  nodes need the same value and the same `PANEL_PORT`. Only a strictly greater
+  (revision, device list, device names) tuple is adopted, so simultaneous
+  changes cannot ping-pong. Without a shared secret, sync stays off
+  (fail-closed). Manual peer-bundle import remains available as a fallback.
 - The `auto_return=false` hold behavior in a real two-node pair, packet-loss
   and timing tests in a real two-node pair remain open.
 - HA is IPv4-only, the agent runs as root and manages the complete Keepalived
@@ -336,7 +341,7 @@ also the source for the Docker Hub repository description.
   `main` and pull requests on Python 3.12 and 3.14.
 - [`Docker image`](.github/workflows/docker-image.yml) builds the `linux/amd64`
   image for pull requests and pushes to `main` without publishing it. Pushing a
-  version tag such as `v2.2.3` publishes the matching image tag to Docker Hub
+  version tag such as `v2.3.0` publishes the matching image tag to Docker Hub
   and updates `latest` for stable versions.
 - The Docker workflow can also be started manually. It builds without pushing
   by default; with `publish=true` and a Docker `tag` it pushes that tag.

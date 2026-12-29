@@ -1506,3 +1506,294 @@ def test_parse_peer_bundle_rejects_duplicate_keys(panel):
     blob = ha_panel.peer_bundle_json(settings).rstrip()[:-1] + ', "format": "awg-lan-panel-ha-peer-bundle"}\n'
     with pytest.raises(ValidationError, match="doppelter Schlüssel"):
         ha_panel.parse_peer_bundle(blob)
+
+
+# --------------------------------------------------- Eigene Gerätenamen (Option B)
+
+def test_device_name_display_save_clear_and_escaping(admin_client, panel, monkeypatch):
+    add_client(panel)
+    monkeypatch.setattr(panel, "neigh", lambda: {DEVICE: "REACHABLE"})
+    monkeypatch.setattr(panel, "hostname", lambda ip: "phone.fritz.box")
+    monkeypatch.setattr(panel, "tunnel_info", lambda: "awglan: up")
+
+    body = admin_client.get("/").get_data(as_text=True)
+    assert "phone.fritz.box" in body  # Reverse-DNS als Fallback/Platzhalter
+    assert "data-auto-refresh" in body
+    assert "class=device-name-form" in body
+    script = admin_client.get("/speed.js").get_data(as_text=True)
+    assert "data-auto-refresh" in script and "pauseAutoRefresh" in script
+
+    response = admin_client.post(
+        "/device/name",
+        data={"csrf_token": csrf(admin_client), "ip": DEVICE,
+              "name": "  <b>Büro & Handy</b>  ", "period": "30d"},
+    )
+    assert response.status_code == 302
+    assert "period=30d" in response.headers["Location"]
+    assert panel.read_names() == {DEVICE: "<b>Büro & Handy</b>"}
+    body = admin_client.get("/").get_data(as_text=True)
+    assert "&lt;b&gt;Büro &amp; Handy&lt;/b&gt;" in body
+    assert "<b>Büro & Handy</b>" not in body
+    assert "Reverse-DNS: phone.fritz.box" in body
+    assert "placeholder='phone.fritz.box'" in body
+
+    # Leeren (auch nur Leerzeichen) löscht die Überschreibung -> Fallback rDNS.
+    response = admin_client.post(
+        "/device/name",
+        data={"csrf_token": csrf(admin_client), "ip": DEVICE, "name": "   "},
+    )
+    assert response.status_code == 302
+    assert panel.read_names() == {}
+    body = admin_client.get("/").get_data(as_text=True)
+    assert "phone.fritz.box" in body
+    assert "Reverse-DNS: phone.fritz.box" not in body
+
+
+def test_device_name_route_validation_csrf_and_unknown_ip(admin_client, panel):
+    add_client(panel)
+    assert admin_client.post(
+        "/device/name", data={"ip": DEVICE, "name": "Handy"}
+    ).status_code == 400
+    assert panel.read_names() == {}
+    for bad_name in ("x" * 65, "a\nb", "a\tb"):
+        response = admin_client.post(
+            "/device/name",
+            data={"csrf_token": csrf(admin_client), "ip": DEVICE, "name": bad_name},
+        )
+        assert response.status_code == 400
+        assert panel.read_names() == {}
+    response = admin_client.post(
+        "/device/name",
+        data={"csrf_token": csrf(admin_client), "ip": "192.168.10.99", "name": "Handy"},
+    )
+    assert response.status_code == 400
+    response = admin_client.post(
+        "/device/name",
+        data={"csrf_token": csrf(admin_client), "ip": "kaputt", "name": "Handy"},
+    )
+    assert response.status_code == 400
+    # Unicode, Leerzeichen und doppelte Namen sind erlaubt; Länge zählt getrimmt.
+    add_client(panel, "192.168.10.51")
+    for ip in (DEVICE, "192.168.10.51"):
+        response = admin_client.post(
+            "/device/name",
+            data={"csrf_token": csrf(admin_client), "ip": ip,
+                  "name": "  Gerät Ä " + "x" * 54 + "  "},
+        )
+        assert response.status_code == 302
+    assert list(panel.read_names().values()) == ["Gerät Ä " + "x" * 54] * 2
+
+
+def test_orphan_names_are_ignored(panel):
+    add_client(panel)
+    with panel.db() as conn:
+        conn.execute("INSERT INTO device_names(ip, name) VALUES(?,?)",
+                     ("192.168.10.77", "Waise"))
+    assert panel.read_names() == {}
+
+
+def test_device_names_survive_add_and_repair_and_are_deleted_with_device(
+    admin_client, panel, monkeypatch
+):
+    add_client(panel)
+    panel.set_device_name(DEVICE, "Handy")
+    monkeypatch.setattr(panel, "apply_rules", lambda *a, **k: None)
+    monkeypatch.setattr(panel, "sample_counters", lambda: None)
+    monkeypatch.setattr(panel, "_write_legacy", lambda ips: None)
+    other = "192.168.10.51"
+    assert admin_client.post(
+        "/add", data={"csrf_token": csrf(admin_client), "ip": other}
+    ).status_code == 302
+    assert panel.read_names() == {DEVICE: "Handy"}
+    assert admin_client.post(
+        "/repair", data={"csrf_token": csrf(admin_client), "ip": DEVICE}
+    ).status_code == 302
+    assert panel.read_names() == {DEVICE: "Handy"}
+    assert admin_client.post(
+        "/del", data={"csrf_token": csrf(admin_client), "ip": DEVICE, "confirm": "yes"}
+    ).status_code == 302
+    assert panel.read_names() == {}
+    # Erneutes Hinzufügen bringt den alten Namen nicht zurück.
+    assert admin_client.post(
+        "/add", data={"csrf_token": csrf(admin_client), "ip": DEVICE}
+    ).status_code == 302
+    assert panel.read_names() == {}
+
+
+def test_remove_device_rolls_back_name_on_rule_failure(panel, monkeypatch):
+    add_client(panel)
+    panel.set_device_name(DEVICE, "Handy")
+    monkeypatch.setattr(panel, "sample_counters", lambda: None)
+    monkeypatch.setattr(panel, "_write_legacy", lambda ips: None)
+
+    def broken(ips=None, **kw):
+        raise panel.PanelError("Regeln kaputt")
+
+    monkeypatch.setattr(panel, "apply_rules", broken)
+    with pytest.raises(panel.PanelError, match="Regeln kaputt"):
+        panel._replace_clients([DEVICE], [])
+    assert panel.read_list() == [DEVICE]
+    assert panel.read_names() == {DEVICE: "Handy"}
+
+
+def test_device_name_with_ha_bumps_revision_once_and_pushes(admin_client, panel, monkeypatch):
+    add_client(panel)
+    settings = write_sample_ha(panel)
+    calls = _mute_sync_io(panel, monkeypatch)
+    sent = []
+    original_urlopen = panel.urllib.request.urlopen
+    panel.urllib.request.urlopen = lambda req, **k: (sent.append(req) or original_urlopen(req, **k))
+    response = admin_client.post(
+        "/device/name",
+        data={"csrf_token": csrf(admin_client), "ip": DEVICE, "name": "Handy"},
+    )
+    assert response.status_code == 302
+    stored = ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings"))
+    assert stored.cluster.revision == settings.cluster.revision + 1
+    assert dict(stored.cluster.device_names) == {DEVICE: "Handy"}
+    file_cluster = ha_panel.read_config_files(panel.HA_CONFIG_DIR)[1]
+    assert file_cluster == stored.cluster
+    assert len(sent) == 1
+    payload = json.loads(sent[0].data.decode("utf-8"))["cluster"]
+    assert payload["device_names"] == {DEVICE: "Handy"}
+
+    # Unveränderter Name: keine neue Revision, kein weiterer Push.
+    response = admin_client.post(
+        "/device/name",
+        data={"csrf_token": csrf(admin_client), "ip": DEVICE, "name": "Handy"},
+    )
+    assert response.status_code == 302
+    assert len(sent) == 1
+    assert ha_panel.read_config_files(panel.HA_CONFIG_DIR)[1].revision == stored.cluster.revision
+
+
+def test_device_name_route_db_error_rolls_back_name(admin_client, panel, monkeypatch):
+    add_client(panel)
+    panel.set_device_name(DEVICE, "Alt")
+    monkeypatch.setattr(panel, "ha_sync_devices",
+                        lambda *a, **k: (_ for _ in ()).throw(panel.PanelError("HA kaputt")))
+    response = admin_client.post(
+        "/device/name",
+        data={"csrf_token": csrf(admin_client), "ip": DEVICE, "name": "Neu"},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "Name konnte nicht gespeichert werden" in response.get_data(as_text=True)
+    assert panel.read_names() == {DEVICE: "Alt"}
+
+
+def test_ha_config_save_takes_device_names_from_db(admin_client, panel, monkeypatch):
+    add_client(panel)
+    settings = write_sample_ha(panel)
+    panel.set_device_name(DEVICE, "Handy")
+    _mute_sync_io(panel, monkeypatch)
+    response = save_form(admin_client, expected_revision=str(settings.cluster.revision))
+    assert response.status_code == 302
+    stored = ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings"))
+    assert dict(stored.cluster.device_names) == {DEVICE: "Handy"}
+    assert stored.cluster.revision == settings.cluster.revision + 1
+
+
+def test_ha_sync_adopts_names_with_same_devices(admin_client, panel, monkeypatch):
+    add_client(panel)
+    settings = write_sample_ha(panel)
+    _mute_sync_io(panel, monkeypatch)
+    applied = []
+    panel.apply_rules = lambda ips=None, **kw: applied.append(list(ips or []))
+    newer = settings.cluster.with_device_names({DEVICE: "Handy"}, settings.cluster.revision + 1)
+    response = _sync_post(admin_client, sync_payload(panel, newer))
+    assert response.status_code == 200
+    assert response.get_json()["adopted"] is True
+    assert panel.read_names() == {DEVICE: "Handy"}
+    stored = ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings"))
+    assert dict(stored.cluster.device_names) == {DEVICE: "Handy"}
+    assert applied == []  # Geräteliste unverändert -> keine Regeländerung
+    # Gleicher Stand nochmal: kein Ping-Pong.
+    response = _sync_post(admin_client, sync_payload(panel, newer))
+    assert response.get_json()["adopted"] is False
+    assert ha_panel.read_config_files(panel.HA_CONFIG_DIR)[1].revision == newer.revision
+
+
+def test_ha_sync_adopts_devices_and_names_with_one_revision(admin_client, panel, monkeypatch):
+    add_client(panel)
+    settings = write_sample_ha(panel)
+    _mute_sync_io(panel, monkeypatch)
+    other = "192.168.10.51"
+    incoming = panel.ClusterConfig.from_dict({
+        **settings.cluster.to_dict(),
+        "revision": settings.cluster.revision + 1,
+        "devices": [DEVICE, other],
+        "device_names": {DEVICE: "Handy", other: "Drucker"},
+    })
+    response = _sync_post(admin_client, sync_payload(panel, incoming))
+    assert response.status_code == 200
+    assert response.get_json()["adopted"] is True
+    assert panel.read_list() == [DEVICE, other]
+    assert panel.read_names() == {DEVICE: "Handy", other: "Drucker"}
+    stored = ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings"))
+    assert stored.cluster.revision == settings.cluster.revision + 1
+    assert dict(stored.cluster.device_names) == {DEVICE: "Handy", other: "Drucker"}
+
+
+def test_ha_sync_old_payload_without_names_does_not_delete_them(admin_client, panel, monkeypatch):
+    add_client(panel)
+    settings = write_sample_ha(panel)
+    _mute_sync_io(panel, monkeypatch)
+    named = settings.cluster.with_device_names({DEVICE: "Handy"}, settings.cluster.revision + 1)
+    assert _sync_post(admin_client, sync_payload(panel, named)).get_json()["adopted"] is True
+    # Alt-Payload (ohne Feld) mit gleicher Revision und gleicher Geräteliste
+    old_raw = named.to_dict()
+    old_raw.pop("device_names")
+    old_cluster = panel.ClusterConfig.from_dict(old_raw)
+    response = _sync_post(admin_client, sync_payload(panel, old_cluster))
+    assert response.status_code == 200
+    assert response.get_json()["adopted"] is False
+    assert panel.read_names() == {DEVICE: "Handy"}
+
+
+def test_peer_bundle_contains_names_and_import_restores_them(admin_client, panel, monkeypatch):
+    add_client(panel)
+    settings = write_sample_ha(panel)
+    _mute_sync_io(panel, monkeypatch)
+    named = settings.cluster.with_device_names({DEVICE: "Handy"}, settings.cluster.revision + 1)
+    write = ha_panel.HaPanelSettings(local=settings.local, peer=settings.peer, cluster=named)
+    ha_panel.write_config_files(panel.HA_CONFIG_DIR, write)
+    panel.set_setting("ha_settings", write.to_json())
+    bundle = admin_client.get("/ha/peer-bundle")
+    assert bundle.status_code == 200
+    data = json.loads(bundle.get_data(as_text=True))
+    assert data["cluster"]["device_names"] == {DEVICE: "Handy"}
+    panel.clear_device_name(DEVICE)
+    response = admin_client.post(
+        "/ha/import",
+        data={"csrf_token": csrf(admin_client), "bundle": json.dumps(data)},
+    )
+    assert response.status_code == 302
+    assert panel.read_names() == {DEVICE: "Handy"}
+    stored = ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings"))
+    assert dict(stored.cluster.device_names) == {DEVICE: "Handy"}
+
+
+def test_name_only_change_does_not_reset_health_or_reload_keepalived(
+    admin_client, panel, tmp_path, monkeypatch
+):
+    add_client(panel)
+    assert save_form(admin_client).status_code == 302
+    agent, runner = make_real_agent(panel, tmp_path)
+    assert agent.tick(1000.0) is False
+    assert agent.record_probe_round(healthy_round(1000.0)).value == "unknown"
+    assert agent.record_probe_round(healthy_round(1001.0)).value == "healthy"
+    calls_before = list(runner.calls)
+    _mute_sync_io(panel, monkeypatch)
+    response = admin_client.post(
+        "/device/name",
+        data={"csrf_token": csrf(admin_client), "ip": DEVICE, "name": "Handy"},
+    )
+    assert response.status_code == 302
+    assert agent.tick(1002.0) is True
+    saved = ha_panel.HaPanelSettings.from_json(panel.get_setting("ha_settings"))
+    assert agent.cluster == saved.cluster
+    assert dict(agent.cluster.device_names) == {DEVICE: "Handy"}
+    assert agent.state.health.state.value == "healthy"
+    assert agent.status(1002.0)["config_hash"] == saved.cluster.config_hash()
+    assert runner.calls == calls_before  # kein keepalived --config-test/reload, kein ip-Aufruf

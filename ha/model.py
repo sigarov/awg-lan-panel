@@ -42,6 +42,7 @@ DEFAULT_SWITCH_HOLD_SECONDS = 15.0
 MAX_DEVICES = 1024
 MAX_PROBE_TARGETS = 8
 MAX_VIP_POOL_SIZE = 1024
+MAX_DEVICE_NAME_LENGTH = 64
 
 HEX_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 IFNAME_RE = re.compile(r"[A-Za-z0-9_.:@-]{1,15}\Z")
@@ -118,6 +119,16 @@ def _string(
     except UnicodeEncodeError:
         _fail(field, "enthält ungültige Unicode-Zeichen.")
     return result
+
+
+def normalize_device_name(value: Any, field: str = "device_name") -> str:
+    """Validiert einen eigenen Gerätenamen (getrimmt, 1–64 Zeichen).
+
+    Unicode und Leerzeichen sind erlaubt; Steuerzeichen und Zeilenumbrüche
+    werden abgelehnt. Die Länge wird nach dem Trimmen in Unicode-Zeichen
+    gemessen.
+    """
+    return _string(value, field, minimum=1, maximum=MAX_DEVICE_NAME_LENGTH)
 
 
 def _id(value: Any, field: str) -> str:
@@ -292,6 +303,7 @@ class ClusterConfig:
     vrid: int
     devices: tuple[str, ...]
     probe_targets: tuple[ProbeTarget, ...]
+    device_names: tuple[tuple[str, str], ...] = ()
     probe_interval: float = DEFAULT_PROBE_INTERVAL
     probe_timeout: float = DEFAULT_PROBE_TIMEOUT
     probe_fall: int = DEFAULT_PROBE_FALL
@@ -302,7 +314,7 @@ class ClusterConfig:
     schema_version: int = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "schema_version": self.schema_version,
             "cluster_id": self.cluster_id,
             "revision": self.revision,
@@ -318,6 +330,9 @@ class ClusterConfig:
             "switch_hold_seconds": self.switch_hold_seconds,
             "auto_return": self.auto_return,
         }
+        if self.device_names:
+            result["device_names"] = dict(self.device_names)
+        return result
 
     def canonical_bytes(self) -> bytes:
         return json.dumps(
@@ -335,6 +350,7 @@ class ClusterConfig:
             "schema_version", "cluster_id", "revision", "vip", "vrid", "devices",
             "probe_targets", "probe_interval", "probe_timeout", "probe_fall",
             "probe_rise", "advert_int", "switch_hold_seconds", "auto_return",
+            "device_names",
         }
         _check_keys(data, allowed=allowed, required={
             "cluster_id", "revision", "vip", "vrid", "devices", "probe_targets",
@@ -357,6 +373,20 @@ class ClusterConfig:
                 _fail(f"devices[{index}]", f"doppelte Geräte-IP {device}.")
             seen.add(device)
             devices.append(device)
+
+        names_raw = data.get("device_names")
+        names: list[tuple[str, str]] = []
+        if names_raw is not None:
+            if not isinstance(names_raw, Mapping):
+                _fail("device_names", "muss ein JSON-Objekt (IP → Name) sein.")
+            for ip_key, name_value in names_raw.items():
+                ip = _ipv4(ip_key, f"device_names[{ip_key!r}]")
+                if ip not in seen:
+                    _fail(f"device_names[{ip_key!r}]",
+                          "die IP ist nicht in devices eingetragen.")
+                name = normalize_device_name(name_value, f"device_names[{ip_key!r}]")
+                names.append((ip, name))
+        names.sort(key=lambda item: item[0])
 
         raw_targets = _list(data["probe_targets"], "probe_targets",
                             minimum=1, maximum=MAX_PROBE_TARGETS)
@@ -388,6 +418,7 @@ class ClusterConfig:
             vrid=vrid,
             devices=tuple(devices),
             probe_targets=tuple(targets),
+            device_names=tuple(names),
             probe_interval=probe_interval,
             probe_timeout=probe_timeout,
             probe_fall=probe_fall,
@@ -409,7 +440,42 @@ class ClusterConfig:
         if isinstance(revision, bool) or not isinstance(revision, int) or revision <= self.revision:
             raise ValidationError("revision: eine neue Revision muss größer als die bisherige sein.")
         raw = self.to_dict()
-        raw["devices"] = list(devices)
+        new_devices = list(devices)
+        raw["devices"] = new_devices
+        if raw.get("device_names"):
+            normalized_new = set()
+            for value in new_devices:
+                if isinstance(value, str):
+                    try:
+                        normalized_new.add(str(ipaddress.IPv4Address(value.strip())))
+                    except ValueError:
+                        pass
+            kept = {
+                ip: name for ip, name in raw["device_names"].items()
+                if ip in normalized_new
+            }
+            if kept:
+                raw["device_names"] = kept
+            else:
+                raw.pop("device_names", None)
+        raw["revision"] = revision
+        return ClusterConfig.from_dict(raw)
+
+    def with_device_names(
+        self, names: Mapping[str, str] | Iterable[tuple[str, str]], revision: int
+    ) -> "ClusterConfig":
+        """Ersetzt die Anzeigenamen; die Geräteliste bleibt unverändert."""
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision <= self.revision:
+            raise ValidationError("revision: eine neue Revision muss größer als die bisherige sein.")
+        raw = self.to_dict()
+        pairs = list(names.items()) if isinstance(names, Mapping) else list(names)
+        mapping: dict[str, str] = {}
+        for ip, name in pairs:
+            mapping[str(ip)] = name
+        if mapping:
+            raw["device_names"] = mapping
+        else:
+            raw.pop("device_names", None)
         raw["revision"] = revision
         return ClusterConfig.from_dict(raw)
 

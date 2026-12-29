@@ -340,3 +340,69 @@ def test_validation_does_not_mutate_input():
     original = copy.deepcopy(raw)
     ClusterConfig.from_dict(raw)
     assert raw == original
+
+
+def test_device_names_roundtrip_sorted_and_hash_stable():
+    raw = cluster_data(device_names={
+        "192.168.10.128": "  Büro-PC  ",
+        "192.168.10.92": "Handy",
+    })
+    config = ClusterConfig.from_dict(raw)
+    assert config.device_names == (
+        ("192.168.10.128", "Büro-PC"),
+        ("192.168.10.92", "Handy"),
+    )
+    assert config.to_dict()["device_names"] == {
+        "192.168.10.92": "Handy",
+        "192.168.10.128": "Büro-PC",
+    }
+    assert ClusterConfig.from_dict(config.to_dict()) == config
+    # Reihenfolge der JSON-Schlüssel ändert weder Bytes noch Hash.
+    reversed_raw = {
+        **raw,
+        "device_names": {
+            "192.168.10.128": "  Büro-PC  ",
+            "192.168.10.92": "Handy",
+        },
+    }
+    assert ClusterConfig.from_dict(reversed_raw).config_hash() == config.config_hash()
+
+    # Alte Payloads ohne Feld bleiben gültig; leere Zuordnung wird nicht geschrieben.
+    plain = ClusterConfig.from_dict(cluster_data())
+    assert plain.device_names == ()
+    assert "device_names" not in plain.to_dict()
+    assert ClusterConfig.from_dict({**cluster_data(), "device_names": {}}).device_names == ()
+
+
+@pytest.mark.parametrize(("names", "needle"), [
+    ({"192.168.10.77": "Fremd"}, "nicht in devices"),
+    ({"192.168.10.92": ""}, "Länge"),
+    ({"192.168.10.92": "x" * 65}, "Länge"),
+    ({"192.168.10.92": "a\nb"}, "Steuerzeichen"),
+    ({"192.168.10.92": "a\tb"}, "Steuerzeichen"),
+    ({"192.168.10.92": 123}, "Zeichenkette"),
+    (["nicht", "erlaubt"], "JSON-Objekt"),
+])
+def test_device_names_reject_invalid_values(names, needle):
+    with pytest.raises(ValidationError, match=needle):
+        ClusterConfig.from_dict(cluster_data(device_names=names))
+
+
+def test_with_devices_keeps_names_of_remaining_and_drops_removed():
+    config = ClusterConfig.from_dict(cluster_data(device_names={
+        "192.168.10.92": "Handy",
+        "192.168.10.128": "Büro-PC",
+    }))
+    reduced = config.with_devices(["192.168.10.128"], 2)
+    assert reduced.devices == ("192.168.10.128",)
+    assert reduced.device_names == (("192.168.10.128", "Büro-PC"),)
+    without_names = config.with_devices(["192.168.10.92"], 2)
+    assert without_names.device_names == (("192.168.10.92", "Handy"),)
+    renamed = config.with_device_names({"192.168.10.92": "Telefon"}, 2)
+    assert renamed.devices == config.devices
+    assert renamed.device_names == (("192.168.10.92", "Telefon"),)
+    cleared = renamed.with_device_names({}, 3)
+    assert cleared.device_names == ()
+    assert "device_names" not in cleared.to_dict()
+    with pytest.raises(ValidationError, match="größer"):
+        config.with_device_names({}, 0)

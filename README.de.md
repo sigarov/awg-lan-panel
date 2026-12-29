@@ -1,5 +1,5 @@
 [![CI](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/sigarov/awg-lan-panel/actions/workflows/tests.yml)
-# AWG LAN Panel 2.2.3 (Deutsch)
+# AWG LAN Panel 2.3.0 (Deutsch)
 
 [English documentation](README.md) · [Quellcode](https://github.com/sigarov/awg-lan-panel) · [Änderungen](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/sigarov/awg-lan-panel)
 
@@ -36,18 +36,18 @@ Das veröffentlichte Image liegt unter
 **[sigarov/awg-lan-panel](https://hub.docker.com/r/sigarov/awg-lan-panel)**:
 
 ```bash
-docker pull sigarov/awg-lan-panel:2.2.3
+docker pull sigarov/awg-lan-panel:2.3.0
 # oder der aktuelle Stand:
 docker pull sigarov/awg-lan-panel:latest
 ```
 
-Die feste Tag-Version `2.2.3` entspricht dem Inhalt von `latest` zum
-Veröffentlichungszeitpunkt. Die früheren Tags `1.0.0`–`2.2.2` bleiben
+Die feste Tag-Version `2.3.0` entspricht dem Inhalt von `latest` zum
+Veröffentlichungszeitpunkt. Die früheren Tags `1.0.0`–`2.2.3` bleiben
 unverändert erreichbar. Die mitgelieferte `compose.yaml` verwendet das
 Docker-Hub-Image (kein lokaler Build nötig). Wer aus dem Quellcode bauen will:
-`docker build -t sigarov/awg-lan-panel:2.2.3 .`
+`docker build -t sigarov/awg-lan-panel:2.3.0 .`
 
-Aktueller Digest von `2.2.3` und `latest`:
+Aktueller Digest von `2.3.0` und `latest`:
 `sha256:c5669919b9b5bdceb95a6af2497edc495b9f7451b919328f4cc6eba22b5f640a`.
 
 ## Funktionen
@@ -67,6 +67,11 @@ Aktueller Digest von `2.2.3` und `latest`:
   in den Einstellungen geändert werden. Kein Zwangswechsel.
 - **Client-Konfiguration:** pro Gerät eine Seite mit IPv4-Adresse, Subnetzmaske,
   Gateway (Host), DNS `1.1.1.1` / `9.9.9.9` und Hinweis IPv6 aus.
+- **Eigene Gerätenamen:** In der Hostname-Spalte lässt sich pro Gerät ein
+  optionaler Anzeigename eintragen (max. 64 Zeichen, Unicode und Leerzeichen
+  erlaubt). Leer bedeutet wie bisher Reverse-DNS. Der Name ist reine Anzeige
+  und ändert Routing, Tunnel und Client-Konfiguration nicht; im HA-Betrieb wird
+  er zur Gegen-Node synchronisiert.
 - **Verbrauchsanzeige:** Heute immer sichtbar; 7 Tage, 30 Tage und Gesamt über
   ein gemeinsames Dropdown in einer Spalte. Aktualisierung etwa jede Minute.
 - **Aktuelle Geschwindigkeit:** pro Gerät ganz rechts ↓ Download / ↑ Upload in
@@ -206,14 +211,15 @@ Stand der Abnahme:
   `probe-docker/` und die Unit-Tests bestehen ebenfalls.
 - Das Halteverhalten mit `auto_return=false` im realen Zwei-Node-Betrieb sowie
   Paketverlust-/Timing-Tests im realen Zwei-Node-Betrieb bleiben offen.
-- Ein automatischer Abgleich der Geräteliste/Revision zwischen zwei Panels
-  erfolgt jetzt über `POST /ha/sync`: Änderungen werden der Gegen-Node
-  mitgeteilt. Der Payload ist mit einem HMAC über `PANEL_SYNC_SECRET`
-  (Fallback `PANEL_SECRET`) signiert – beide Nodes brauchen denselben Wert
-  und denselben `PANEL_PORT`; nur (Revision, Geräteliste)-Stände, die strikt
-  größer sind als der eigene, werden übernommen (kein Ping-Pong bei
-  gleichzeitigen Änderungen). Das manuelle Peer-Paket bleibt als Fallback.
-  Ohne Secret wird nicht synchronisiert (fail-closed).
+- Ein automatischer Abgleich von Geräteliste, eigenen Gerätenamen und Revision
+  zwischen zwei Panels erfolgt jetzt über `POST /ha/sync`: Änderungen werden
+  der Gegen-Node mitgeteilt. Der Payload ist mit einem HMAC über
+  `PANEL_SYNC_SECRET` (Fallback `PANEL_SECRET`) signiert – beide Nodes brauchen
+  denselben Wert und denselben `PANEL_PORT`; nur (Revision, Geräteliste,
+  Gerätenamen)-Stände, die strikt größer sind als der eigene, werden
+  übernommen (kein Ping-Pong bei gleichzeitigen Änderungen). Das manuelle
+  Peer-Paket bleibt als Fallback. Ohne Secret wird nicht synchronisiert
+  (fail-closed).
 - HA ist nur für IPv4 vorgesehen, der Agent läuft als root und verwaltet die
   komplette Keepalived-Konfigurationsdatei.
 
@@ -319,7 +325,7 @@ LAN-Ausnahme, `ip rule` und iptables-Zählerkette wurden geprüft.
   `main` und bei Pull Requests auf Python 3.12 und 3.14 aus.
 - [`Docker image`](.github/workflows/docker-image.yml) baut das
   `linux/amd64`-Image bei Pull Requests und Pushes auf `main`, ohne es zu
-  veröffentlichen. Ein Versions-Tag wie `v2.2.3` veröffentlicht den passenden
+  veröffentlichen. Ein Versions-Tag wie `v2.3.0` veröffentlicht den passenden
   Image-Tag auf Docker Hub und aktualisiert `latest` für stabile Versionen.
 - Der Docker-Workflow kann auch manuell gestartet werden. Standardmäßig baut
   er nur; mit `publish=true` und einem Docker-`tag` veröffentlicht er genau

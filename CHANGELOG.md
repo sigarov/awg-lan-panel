@@ -1,4 +1,29 @@
-# Änderungen – AWG LAN Panel 2.2.3
+# Änderungen – AWG LAN Panel 2.3.0
+
+## 2.3.0 – Eigene Gerätenamen mit HA-Abgleich
+
+Docker-Image: `sigarov/awg-lan-panel:2.3.0` und `latest` (amd64/arm64).
+
+- **Eigene Gerätenamen:** In der Hostname-Spalte der Geräteseite lässt sich pro
+  Gerät ein Anzeigename eintragen (max. 64 Zeichen nach Trim, Unicode und
+  Leerzeichen erlaubt, Steuerzeichen/Zeilenumbrüche abgelehnt, doppelte Namen
+  erlaubt). Leer löscht die Überschreibung und fällt auf Reverse-DNS zurück;
+  der Name ist reine Anzeige und beeinflusst Routing, Tunnel und
+  Client-Konfiguration nicht. Der 60-s-Auto-Refresh pausiert beim Bearbeiten.
+- **HA-Synchronisation (Option B):** Gerätenamen stehen als optionales Feld
+  `device_names` in `ClusterConfig` (`node.json`/`cluster.json`), werden mit
+  der Geräteliste zusammen in genau einer Revision geändert und über
+  `POST /ha/sync` (HMAC-signiert) zwischen beiden Panels abgeglichen. Alte
+  Payloads ohne Feld bleiben lesbar; Übernahme in die Datenbank, Peer-Paket-
+  Import und `form_to_settings` berücksichtigen die Namen. Der Host-Agent
+  übernimmt reine Namensänderungen ohne Health-Reset und ohne
+  Keepalived-/Routing-Neuanwendung. Entfernen eines Geräts löscht auch seinen
+  Namen (Rollback stellt ihn wieder her); Waisen werden ignoriert.
+- **Datenbank:** neue Tabelle `device_names(ip TEXT PRIMARY KEY, name TEXT NOT
+  NULL)` (nur `CREATE TABLE IF NOT EXISTS`, keine Migration nötig).
+- **Hinweis Rollout:** Vor dem ersten nichtleeren Namen müssen Agent und Panel
+  auf beiden Nodes aktualisiert werden (Agent zuerst); alte Agenten/Reader
+  lehnen das neue Feld ab, sobald es nichtleer ist.
 
 ## 2.2.3 – Sync-Härtung, Tunnel-Überwachung, Agent-Verfeinerung
 

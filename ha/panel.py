@@ -302,6 +302,7 @@ def form_to_settings(
     *,
     devices: Sequence[str],
     previous_cluster: ClusterConfig | None = None,
+    device_names: Mapping[str, str] | None = None,
 ) -> HaPanelSettings:
     """Validiert das Formular mit den gemeinsamen Modellen und hebt die Revision an.
 
@@ -349,6 +350,14 @@ def form_to_settings(
         raise ValidationError(f"Gegen-Node: {exc}") from None
 
     revision = previous_cluster.revision if previous_cluster is not None else 1
+    if device_names is None:
+        device_names = dict(previous_cluster.device_names) if previous_cluster is not None else {}
+    device_set = set(devices)
+    names = {
+        str(ip): str(name)
+        for ip, name in device_names.items()
+        if str(ip) in device_set
+    }
     cluster_raw: dict[str, Any] = {
         "cluster_id": _text(form, "cluster_id") or new_cluster_id(),
         "revision": revision,
@@ -358,6 +367,8 @@ def form_to_settings(
         "probe_targets": _probe_targets_from_text(_text(form, "probe_targets")),
         "auto_return": _truthy(form.get("auto_return")),
     }
+    if names:
+        cluster_raw["device_names"] = names
     for key, label in (
         ("probe_interval", "probe_interval"),
         ("probe_timeout", "probe_timeout"),
