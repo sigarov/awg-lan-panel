@@ -17,6 +17,7 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import math
+import os
 import queue
 import socket
 import ssl
@@ -35,6 +36,17 @@ DNS_TIMEOUT_MESSAGE = "Probe-Zeitbudget bei der DNS-Auflösung überschritten."
 _MAX_SO_MARK = 0x7FFFFFFF
 _SO_BINDTODEVICE = getattr(socket, "SO_BINDTODEVICE", 25)
 _SO_MARK = getattr(socket, "SO_MARK", 36)
+
+
+def _allow_private_targets() -> bool:
+    """Nur für Testaufbauten: erlaubt private IPv4 als Probe-Ziel.
+
+    Die Produktion setzt ``HA_PROBE_ALLOW_PRIVATE`` nicht – der öffentliche
+    Unicast-Zwang bleibt dort der Nachweis, dass die Probe wirklich durch den
+    Tunnel läuft. Der offline-fähige E2E-Harness (probe-docker) setzt die
+    Variable, damit sein lokaler Health-Container als Ziel dienen kann.
+    """
+    return os.environ.get("HA_PROBE_ALLOW_PRIVATE", "").strip() == "1"
 
 Resolver = Callable[[str, int, int, int], list[tuple[Any, ...]]]
 Exchange = Callable[[ProbeTarget, str, str | None, int | None, float], tuple[int, bytes]]
@@ -148,14 +160,16 @@ def resolve_public_ipv4(host: str, resolver: Resolver = socket.getaddrinfo) -> s
     """Löst einmalig auf und akzeptiert nur öffentliche IPv4-Ziele.
 
     Private, CGNAT-, Loopback-, Link-Local- und Multicast-Ziele sind weder
-    öffentlich erreichbar noch ein Nachweis für den Tunnel.
+    öffentlich erreichbar noch ein Nachweis für den Tunnel. Nur Testaufbauten
+    (``HA_PROBE_ALLOW_PRIVATE=1``) dürfen davon abweichen.
     """
+    allow_private = _allow_private_targets()
     try:
         literal = ipaddress.IPv4Address(host)
     except ValueError:
         literal = None
     if literal is not None:
-        if not is_public_unicast_ipv4(literal):
+        if not allow_private and not is_public_unicast_ipv4(literal):
             raise ProbeFailure("Das Probe-Ziel ist keine öffentliche IPv4-Adresse.")
         return str(literal)
     try:
@@ -168,7 +182,7 @@ def resolve_public_ipv4(host: str, resolver: Resolver = socket.getaddrinfo) -> s
             address = ipaddress.IPv4Address(answer[4][0])
         except (IndexError, TypeError, ValueError):
             raise ProbeFailure("DNS-Antwort enthält keine gültige IPv4-Adresse.") from None
-        if not is_public_unicast_ipv4(address):
+        if not allow_private and not is_public_unicast_ipv4(address):
             raise ProbeFailure(
                 f"DNS-Auflösung liefert die nicht öffentliche Adresse {address}; Probe abgelehnt."
             )

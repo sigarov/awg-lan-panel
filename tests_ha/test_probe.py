@@ -204,6 +204,32 @@ def test_literal_private_ip_is_rejected_without_calling_resolver():
     assert called == []
 
 
+def test_private_targets_are_allowed_only_with_test_switch(monkeypatch):
+    # Produktion: private DNS-Antworten bleiben abgelehnt (Tunnel-Nachweis).
+    resolver = lambda *args: [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.88.0.9", 0))
+    ]
+    result = run_probe(target(), interface="awglan", resolver=resolver,
+                       exchange=lambda *args: (200, b""))
+    assert result.ok is False
+    assert "nicht öffentliche" in result.error
+
+    # Testaufbauten (offline E2E): HA_PROBE_ALLOW_PRIVATE=1 erlaubt private Ziele.
+    monkeypatch.setenv("HA_PROBE_ALLOW_PRIVATE", "1")
+    used = []
+
+    def exchange(*args):
+        used.append(args)
+        return 200, b"awg-probe-ok"
+
+    result = run_probe(target(), interface="awglan", resolver=resolver,
+                       exchange=exchange)
+    assert result.ok is True
+    assert result.resolved_ip == "10.88.0.9"
+    assert len(used) == 1
+    assert used[0][1] == "10.88.0.9"
+
+
 def test_dns_errors_no_answers_and_invalid_answers_become_failed_results():
     def broken(*args):
         raise OSError("resolver down")
